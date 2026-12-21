@@ -1,0 +1,10 @@
+{
+  "name": "Remix Svara — AI Audiobook Reader",
+  "description": "Personal command-driven AI audiobook and interactive PDF reader powered by Gemini expressive voices, Live voice commands, and English-to-Hindi translation.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
