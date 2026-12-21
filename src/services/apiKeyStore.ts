@@ -65,3 +65,44 @@ export function subscribeApiKeyChange(listener: ApiKeyListener): () => void {
     listeners.delete(listener);
   };
 }
+
+// Browser-only storage for Google Drive OAuth Client ID (used on GitHub Pages / static hosts)
+const GOOGLE_CLIENT_ID_STORAGE_KEY = 'svara_google_oauth_client_id_v1';
+const googleClientIdListeners = new Set<ApiKeyListener>();
+
+export function getGoogleClientId(): string {
+  try {
+    return (localStorage.getItem(GOOGLE_CLIENT_ID_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function hasGoogleClientId(): boolean {
+  return getGoogleClientId().length > 0;
+}
+
+export function setGoogleClientId(rawClientId: string): void {
+  const cleaned = rawClientId.trim();
+  try {
+    if (cleaned) {
+      localStorage.setItem(GOOGLE_CLIENT_ID_STORAGE_KEY, cleaned);
+    } else {
+      localStorage.removeItem(GOOGLE_CLIENT_ID_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  googleClientIdListeners.forEach((fn) => fn());
+}
+
+export function clearGoogleClientId(): void {
+  setGoogleClientId('');
+}
+
+export function subscribeGoogleClientIdChange(listener: ApiKeyListener): () => void {
+  googleClientIdListeners.add(listener);
+  return () => {
+    googleClientIdListeners.delete(listener);
+  };
+}

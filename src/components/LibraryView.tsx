@@ -8,6 +8,8 @@ interface LibraryViewProps {
   books: BookSummaryItem[];
   activeBookId: string | null;
   parseProgress: PdfParseProgress | null;
+  isDriveConnected: boolean;
+  onOpenGoogleDrive: () => void;
   onSelectPdfFile: (file: File) => void;
   onLoadSampleBook: () => void;
   onOpenBook: (bookId: string) => void;
@@ -18,6 +20,8 @@ export function LibraryView({
   books,
   activeBookId,
   parseProgress,
+  isDriveConnected,
+  onOpenGoogleDrive,
   onSelectPdfFile,
   onLoadSampleBook,
   onOpenBook,
@@ -81,38 +85,31 @@ export function LibraryView({
           </p>
         </div>
 
-        <div className="flex flex-col items-start md:items-end gap-2 shrink-0">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-            >
-              <FileUp className="w-4 h-4 shrink-0" />
-              <span>Open Local PDF</span>
-            </button>
-            <button
-              type="button"
-              onClick={onLoadSampleBook}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] bg-[#FFF7F0] dark:bg-[#241D1A] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#1A1817] dark:text-[#FFF1E5] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <BookOpen className="w-4 h-4 shrink-0" />
-              <span>Sample Book</span>
-            </button>
-            <button
-              type="button"
-              disabled
-              aria-disabled="true"
-              title="Google Drive sign-in is unavailable outside AI Studio"
-              className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFC7B2] dark:border-[#3B302B] bg-[#F2DFCE]/60 dark:bg-[#241D1A]/60 text-[#8A7E76] dark:text-[#7D7066] text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-not-allowed opacity-70"
-            >
-              <HardDrive className="w-4 h-4 shrink-0" />
-              <span>Open from Google Drive</span>
-            </button>
-          </div>
-          <p className="text-[11px] text-[#7A7069] dark:text-[#9E8F83]">
-            Google Drive sign-in is unavailable outside AI Studio — use Open Local PDF or Sample Book.
-          </p>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenGoogleDrive}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+          >
+            <HardDrive className="w-4 h-4 shrink-0" />
+            <span>{isDriveConnected ? 'Google Drive' : 'Open from Google Drive'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] bg-[#FFF7F0] dark:bg-[#241D1A] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#1A1817] dark:text-[#FFF1E5] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileUp className="w-4 h-4 shrink-0" />
+            <span>Open Local PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={onLoadSampleBook}
+            className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFC7B2] dark:border-[#3B302B] hover:bg-[#FFF7F0] dark:hover:bg-[#241D1A] text-[#4D4744] dark:text-[#D8C7B8] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <BookOpen className="w-4 h-4 shrink-0" />
+            <span>Sample Book</span>
+          </button>
         </div>
       </section>
 
@@ -153,7 +150,8 @@ export function LibraryView({
               Your shelf is ready
             </h2>
             <p className="text-sm text-[#66605C] dark:text-[#B8A89B]">
-              Open a PDF from your device, drag and drop a file here, or try the sample book above.
+              Choose a PDF from Google Drive, open a local file from your device, or try the sample
+              book above.
             </p>
           </div>
         </section>

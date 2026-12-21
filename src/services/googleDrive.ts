@@ -4,16 +4,91 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { getGoogleClientId } from './apiKeyStore';
 
 export const SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
+const GIS_SCOPES = [
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+];
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+export interface DriveAccountUser {
+  email: string | null;
+  displayName: string | null;
+}
 
-function createDriveProvider(switchAccount = false): GoogleAuthProvider {
+interface GisTokenResponse {
+  access_token?: string;
+  error?: string;
+  error_description?: string;
+}
+
+interface GisErrorCallbackPayload {
+  type?: string;
+  message?: string;
+}
+
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        oauth2?: {
+          initTokenClient: (config: {
+            client_id: string;
+            scope: string;
+            callback: (response: GisTokenResponse) => void;
+            error_callback?: (error: GisErrorCallbackPayload) => void;
+          }) => GisTokenClient;
+          revoke?: (token: string, done?: () => void) => void;
+        };
+      };
+    };
+  }
+}
+
+/**
+ * Returns true when running on AI Studio / localhost where Firebase Auth OAuth works out of the box.
+ */
+export function isAiStudioOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.web.app') ||
+    host.endsWith('.firebaseapp.com')
+  );
+}
+
+/**
+ * Google Drive sign-in is ready if the user saved their own Google OAuth Client ID
+ * (works on GitHub Pages and any domain) OR if running on an AI Studio preview origin.
+ */
+export function isGoogleDriveSignInConfigured(): boolean {
+  return Boolean(getGoogleClientId()) || isAiStudioOrigin();
+}
+
+let firebaseAuthInstance: Auth | null = null;
+
+function getFirebaseAuthLazy(): Auth {
+  if (!firebaseAuthInstance) {
+    const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    firebaseAuthInstance = getAuth(app);
+  }
+  return firebaseAuthInstance;
+}
+
+function createDriveProvider(auth: Auth, switchAccount = false): GoogleAuthProvider {
   const driveProvider = new GoogleAuthProvider();
   for (const scope of SCOPES) {
     driveProvider.addScope(scope);
@@ -27,9 +102,54 @@ function createDriveProvider(switchAccount = false): GoogleAuthProvider {
   return driveProvider;
 }
 
+let gisLoadPromise: Promise<void> | null = null;
+
+function loadGoogleGisScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Google Sign-In is only available in a browser.'));
+  }
+  if (window.google?.accounts?.oauth2?.initTokenClient) {
+    return Promise.resolve();
+  }
+  if (gisLoadPromise) return gisLoadPromise;
+
+  gisLoadPromise = new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://accounts.google.com/gsi/client"]'
+    );
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          gisLoadPromise = null;
+          reject(new Error('Could not load Google Sign-In script. Check your internet connection.'));
+        },
+        { once: true }
+      );
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      gisLoadPromise = null;
+      reject(new Error('Could not load Google Sign-In script. Check your internet connection.'));
+    };
+    document.head.appendChild(script);
+  });
+
+  return gisLoadPromise;
+}
+
 // Keep the OAuth access token strictly in memory (never localStorage/sessionStorage)
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
+let cachedUser: DriveAccountUser | null = null;
+let activeAuthMethod: 'gis' | 'firebase' | null = null;
 
 export type DriveBrowseScope = 'my-drive' | 'shared' | 'all-pdfs';
 
@@ -46,40 +166,162 @@ export interface DriveItem {
 export type DrivePdfFile = DriveItem;
 
 export function initGoogleDriveAuth(
-  onAuthChange?: (user: User | null, token: string | null) => void
+  onAuthChange?: (user: DriveAccountUser | null, token: string | null) => void
 ) {
-  return onAuthStateChanged(auth, (user: User | null) => {
-    if (user) {
-      if (cachedAccessToken) {
-        onAuthChange?.(user, cachedAccessToken);
-      } else if (!isSigningIn) {
-        // Firebase remembers the user across reloads, but the in-memory OAuth token
-        // is cleared on reload for security and needs a quick reconnect.
-        onAuthChange?.(user, null);
+  // On GitHub Pages / external hosts, don't auto-init Firebase Auth (GIS handles sign-in cleanly)
+  if (!isAiStudioOrigin() || getGoogleClientId()) {
+    onAuthChange?.(cachedUser, cachedAccessToken);
+    return () => {};
+  }
+
+  try {
+    const auth = getFirebaseAuthLazy();
+    return onAuthStateChanged(auth, (user: User | null) => {
+      if (activeAuthMethod === 'gis') return;
+      if (user) {
+        const mapped: DriveAccountUser = {
+          email: user.email,
+          displayName: user.displayName,
+        };
+        cachedUser = mapped;
+        if (cachedAccessToken) {
+          onAuthChange?.(mapped, cachedAccessToken);
+        } else if (!isSigningIn) {
+          onAuthChange?.(mapped, null);
+        }
+      } else {
+        cachedAccessToken = null;
+        cachedUser = null;
+        onAuthChange?.(null, null);
       }
-    } else {
-      cachedAccessToken = null;
-      onAuthChange?.(null, null);
+    });
+  } catch {
+    return () => {};
+  }
+}
+
+async function fetchGoogleUserProfile(accessToken: string): Promise<DriveAccountUser> {
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (res.ok) {
+      const info = await res.json();
+      return {
+        email: typeof info?.email === 'string' ? info.email : null,
+        displayName: typeof info?.name === 'string' ? info.name : null,
+      };
     }
+  } catch {
+    // non-fatal; Drive browsing still works with just the access token
+  }
+  return { email: null, displayName: 'Google Account' };
+}
+
+async function signInViaGis(
+  clientId: string,
+  switchAccount: boolean
+): Promise<{ user: DriveAccountUser; accessToken: string }> {
+  await loadGoogleGisScript();
+  const oauth2 = window.google?.accounts?.oauth2;
+  if (!oauth2?.initTokenClient) {
+    throw new Error('Google Sign-In failed to initialize. Please reload and try again.');
+  }
+
+  const accessToken = await new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error, token?: string) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else if (token) resolve(token);
+      else reject(new Error('Google Drive access token was not returned.'));
+    };
+
+    const tokenClient = oauth2.initTokenClient({
+      client_id: clientId,
+      scope: GIS_SCOPES.join(' '),
+      callback: (resp: GisTokenResponse) => {
+        if (resp?.error) {
+          if (resp.error === 'access_denied') {
+            finish(new Error('Google Drive permission was denied. Please allow read-only Drive access to browse your PDFs.'));
+          } else {
+            finish(new Error(resp.error_description || `Google Sign-In error: ${resp.error}`));
+          }
+          return;
+        }
+        if (!resp?.access_token) {
+          finish(new Error('Google Drive access token was not returned. Please try again.'));
+          return;
+        }
+        finish(undefined, resp.access_token);
+      },
+      error_callback: (err: GisErrorCallbackPayload) => {
+        if (err?.type === 'popup_closed') {
+          finish(new Error('Sign-in popup was closed before completing. Tap Sign in with Google when ready.'));
+        } else if (err?.type === 'popup_failed_to_open') {
+          finish(new Error('Pop-up was blocked by your browser. Please allow pop-ups for this site and try again.'));
+        } else {
+          finish(new Error(err?.message || 'Google Sign-In could not be completed. Check your OAuth Client ID and Authorized JavaScript origin.'));
+        }
+      },
+    });
+
+    tokenClient.requestAccessToken({
+      prompt: switchAccount ? 'select_account' : 'consent',
+    });
   });
+
+  const user = await fetchGoogleUserProfile(accessToken);
+  activeAuthMethod = 'gis';
+  cachedAccessToken = accessToken;
+  cachedUser = user;
+  return { user, accessToken };
 }
 
 export async function signInWithGoogleDrive(options?: {
   switchAccount?: boolean;
 }): Promise<{
-  user: User;
+  user: DriveAccountUser;
   accessToken: string;
 }> {
+  const customClientId = getGoogleClientId();
+
+  // Prefer Google Identity Services whenever user configured a Client ID (works on GitHub Pages!)
+  if (customClientId) {
+    try {
+      isSigningIn = true;
+      return await signInViaGis(customClientId, Boolean(options?.switchAccount));
+    } finally {
+      isSigningIn = false;
+    }
+  }
+
+  // On non-AI-Studio domains (like GitHub Pages) without a Client ID, guide user cleanly
+  if (!isAiStudioOrigin()) {
+    throw new Error(
+      'Please paste your Google OAuth Client ID first so Google Drive sign-in can work on this website.'
+    );
+  }
+
+  // Fallback for AI Studio preview / localhost using built-in Firebase Auth
   try {
     isSigningIn = true;
-    const driveProvider = createDriveProvider(Boolean(options?.switchAccount));
+    const auth = getFirebaseAuthLazy();
+    const driveProvider = createDriveProvider(auth, Boolean(options?.switchAccount));
     const result = await signInWithPopup(auth, driveProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Google Drive access token was not returned. Please try signing in again.');
     }
+    const mappedUser: DriveAccountUser = {
+      email: result.user.email,
+      displayName: result.user.displayName,
+    };
+    activeAuthMethod = 'firebase';
     cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
+    cachedUser = mappedUser;
+    return { user: mappedUser, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
   }
@@ -94,8 +336,26 @@ export function clearCachedDriveToken(): void {
 }
 
 export async function signOutGoogleDrive(): Promise<void> {
+  const tokenToRevoke = cachedAccessToken;
   cachedAccessToken = null;
-  await auth.signOut();
+  cachedUser = null;
+
+  if (activeAuthMethod === 'gis') {
+    activeAuthMethod = null;
+    if (tokenToRevoke && window.google?.accounts?.oauth2?.revoke) {
+      try {
+        window.google.accounts.oauth2.revoke(tokenToRevoke, () => {});
+      } catch {
+        // ignore revoke errors
+      }
+    }
+    return;
+  }
+
+  activeAuthMethod = null;
+  if (firebaseAuthInstance) {
+    await firebaseAuthInstance.signOut();
+  }
 }
 
 export class DriveAuthExpiredError extends Error {
@@ -151,7 +411,6 @@ export async function listDriveItems(
     const escaped = qTerm.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     filters.push(folderAndPdfFilter);
     filters.push(`(name contains '${escaped}' or fullText contains '${escaped}')`);
-    // Google Drive API v3 does not allow orderBy together with fullText queries
     useOrderBy = null;
   } else if (scope === 'all-pdfs') {
     filters.push(pdfOnlyFilter);
@@ -248,7 +507,6 @@ export async function listDriveItems(
       return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
     });
   } else if (scope !== 'all-pdfs') {
-    // Ensure folders always stay cleanly grouped above PDFs (even for folder shortcuts)
     items.sort((a, b) => {
       if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
       return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });

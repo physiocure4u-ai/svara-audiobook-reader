@@ -78,7 +78,15 @@ import { AudioSettingsView } from './components/AudioSettingsView';
 import { SettingsView } from './components/SettingsView';
 import { CommandConsole } from './components/CommandConsole';
 import { ListeningModePanel } from './components/ListeningModePanel';
+import { GoogleDriveBrowserModal } from './components/GoogleDriveBrowserModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  clearCachedDriveToken,
+  initGoogleDriveAuth,
+  signInWithGoogleDrive,
+  signOutGoogleDrive,
+  type DriveAccountUser,
+} from './services/googleDrive';
 import { resolveActiveReadAlongLocation } from './utils/readAlong';
 
 type NavTab = 'player' | 'library' | 'chapters' | 'audio' | 'settings';
@@ -136,6 +144,13 @@ export default function App() {
 
   // Browser-saved Gemini API key status
   const [hasApiKey, setHasApiKey] = useState<boolean>(() => hasGeminiApiKey());
+
+  // Google Drive Auth & Browser state (access token kept strictly in memory)
+  const [driveUser, setDriveUser] = useState<DriveAccountUser | null>(null);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
+  const [isDriveModalOpen, setIsDriveModalOpen] = useState<boolean>(false);
+  const [isDriveSigningIn, setIsDriveSigningIn] = useState<boolean>(false);
+  const [driveAuthError, setDriveAuthError] = useState<string | null>(null);
 
   // Refs for fresh state inside engine / live callbacks
   const bookRef = useRef<BookRecord | null>(null);
@@ -264,6 +279,47 @@ export default function App() {
       unsub();
       window.removeEventListener('storage', syncKey);
     };
+  }, []);
+
+  // Keep Google Drive auth listener synced with in-memory access token
+  useEffect(() => {
+    const unsubscribe = initGoogleDriveAuth((signedInUser, accessToken) => {
+      setDriveUser(signedInUser);
+      setDriveAccessToken(accessToken);
+    });
+    return unsubscribe;
+  }, []);
+
+  const handleDriveSignIn = useCallback(async (switchAccount = false) => {
+    setIsDriveSigningIn(true);
+    setDriveAuthError(null);
+    try {
+      const result = await signInWithGoogleDrive({ switchAccount });
+      setDriveUser(result.user);
+      setDriveAccessToken(result.accessToken);
+    } catch (err: any) {
+      console.error('[Google Drive Sign-In Error]', err);
+      setDriveAuthError(
+        err?.code === 'auth/popup-blocked'
+          ? 'Pop-up was blocked by your browser. Please allow pop-ups for this site and try again.'
+          : err?.code === 'auth/popup-closed-by-user'
+            ? 'Sign-in was cancelled. Tap Continue with Google whenever you are ready.'
+            : err?.message || 'Could not sign in with Google. Please try again.'
+      );
+    } finally {
+      setIsDriveSigningIn(false);
+    }
+  }, []);
+
+  const handleDriveSignOut = useCallback(async () => {
+    await signOutGoogleDrive();
+    setDriveUser(null);
+    setDriveAccessToken(null);
+  }, []);
+
+  const handleDriveAuthExpired = useCallback(() => {
+    clearCachedDriveToken();
+    setDriveAccessToken(null);
   }, []);
 
   /**
@@ -1249,7 +1305,7 @@ export default function App() {
           <div className="shrink-0">
             <button
               type="button"
-              onClick={() => topFileInputRef.current?.click()}
+              onClick={() => setIsDriveModalOpen(true)}
               className="min-h-[40px] px-4 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <FileUp className="w-3.5 h-3.5" />
@@ -1321,6 +1377,8 @@ export default function App() {
             books={library}
             activeBookId={book?.id ?? null}
             parseProgress={parseProgress}
+            isDriveConnected={Boolean(driveAccessToken)}
+            onOpenGoogleDrive={() => setIsDriveModalOpen(true)}
             onSelectPdfFile={handleSelectPdfFile}
             onLoadSampleBook={handleLoadSampleBook}
             onOpenBook={openBookFromLibrary}
@@ -1349,6 +1407,8 @@ export default function App() {
                 books={library}
                 activeBookId={null}
                 parseProgress={parseProgress}
+                isDriveConnected={Boolean(driveAccessToken)}
+                onOpenGoogleDrive={() => setIsDriveModalOpen(true)}
                 onSelectPdfFile={handleSelectPdfFile}
                 onLoadSampleBook={handleLoadSampleBook}
                 onOpenBook={openBookFromLibrary}
@@ -1903,6 +1963,21 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {/* Google Drive & Local PDF Picker Modal */}
+      <GoogleDriveBrowserModal
+        open={isDriveModalOpen}
+        user={driveUser}
+        accessToken={driveAccessToken}
+        isSigningIn={isDriveSigningIn}
+        authError={driveAuthError}
+        onClose={() => setIsDriveModalOpen(false)}
+        onSignIn={handleDriveSignIn}
+        onSignOut={handleDriveSignOut}
+        onAuthExpired={handleDriveAuthExpired}
+        onOpenLocalPicker={() => topFileInputRef.current?.click()}
+        onFileDownloaded={(file) => void handleSelectPdfFile(file)}
+      />
 
       <OfflineIndicator />
     </div>

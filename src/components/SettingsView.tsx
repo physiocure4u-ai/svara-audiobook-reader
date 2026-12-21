@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -13,8 +15,13 @@ import {
 } from 'lucide-react';
 import {
   clearGeminiApiKey,
+  clearGoogleClientId,
   getGeminiApiKey,
+  getGoogleClientId,
+  hasGoogleClientId,
   setGeminiApiKey,
+  setGoogleClientId,
+  subscribeGoogleClientIdChange,
 } from '../services/apiKeyStore';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -27,11 +34,31 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
   const [showKey, setShowKey] = useState<boolean>(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
 
+  const [clientIdInput, setClientIdInput] = useState<string>(() => getGoogleClientId());
+  const [savedClientId, setSavedClientId] = useState<boolean>(() => hasGoogleClientId());
+  const [clientIdMessage, setClientIdMessage] = useState<string | null>(null);
+  const [copiedOrigin, setCopiedOrigin] = useState<boolean>(false);
+
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
   useEffect(() => {
     setKeyInput(getGeminiApiKey());
   }, [hasApiKey]);
 
-  const handleSave = (e: React.FormEvent) => {
+  useEffect(() => {
+    const sync = () => {
+      setClientIdInput(getGoogleClientId());
+      setSavedClientId(hasGoogleClientId());
+    };
+    const unsub = subscribeGoogleClientIdChange(sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      unsub();
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+
+  const handleSaveKey = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = keyInput.trim();
     setGeminiApiKey(trimmed);
@@ -43,11 +70,31 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
     );
   };
 
-  const handleClear = () => {
+  const handleClearKey = () => {
     clearGeminiApiKey();
     setKeyInput('');
     setShowKey(false);
     setSaveMessage('API key removed from this browser.');
+  };
+
+  const handleSaveClientId = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = clientIdInput.trim();
+    setGoogleClientId(trimmed);
+    setClientIdInput(trimmed);
+    setSavedClientId(Boolean(trimmed));
+    setClientIdMessage(
+      trimmed
+        ? 'Google Drive Client ID saved in this browser. You can now open PDFs from Google Drive.'
+        : 'Google Drive Client ID cleared from this browser.'
+    );
+  };
+
+  const handleClearClientId = () => {
+    clearGoogleClientId();
+    setClientIdInput('');
+    setSavedClientId(false);
+    setClientIdMessage('Google Drive Client ID removed from this browser.');
   };
 
   return (
@@ -57,7 +104,8 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
           Settings
         </h1>
         <p className="text-sm text-[#66605C] dark:text-[#B8A89B] mt-0.5">
-          Connect your own Gemini API key and install Svara on your phone.
+          Connect your Gemini API key, enable Google Drive on GitHub Pages, and install Svara on
+          your phone.
         </p>
       </div>
 
@@ -73,7 +121,8 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
                 Gemini API Key
               </h2>
               <p className="text-xs sm:text-sm text-[#66605C] dark:text-[#B8A89B] mt-0.5">
-                Required for AI narration voices, English-to-Hindi translation, voice commands, and Q&amp;A.
+                Required for AI narration voices, English-to-Hindi translation, voice commands, and
+                Q&amp;A.
               </p>
             </div>
           </div>
@@ -93,11 +142,12 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
 
         {!hasApiKey && (
           <div className="rounded-xl p-3.5 bg-[#FEF3E2] dark:bg-amber-950/35 border border-[#F0D1A1] dark:border-amber-900/60 text-xs sm:text-sm text-[#7A470E] dark:text-amber-200 leading-relaxed">
-            No Gemini API key is saved yet. Paste your personal Gemini API key below so Svara can narrate your PDFs, translate pages into Hindi, and answer questions.
+            No Gemini API key is saved yet. Paste your personal Gemini API key below so Svara can
+            narrate your PDFs, translate pages into Hindi, and answer questions.
           </div>
         )}
 
-        <form onSubmit={handleSave} className="space-y-4">
+        <form onSubmit={handleSaveKey} className="space-y-4">
           <div className="space-y-2">
             <label
               htmlFor="gemini-api-key-input"
@@ -140,7 +190,7 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
               {hasApiKey && (
                 <button
                   type="button"
-                  onClick={handleClear}
+                  onClick={handleClearKey}
                   className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] hover:bg-[#FCE8E6] dark:hover:bg-red-950/40 text-[#8A1C1C] dark:text-red-300 text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" />
@@ -196,6 +246,146 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
         </div>
       </section>
 
+      {/* Google Drive Connection (GitHub Pages OAuth Client ID) */}
+      <section className="rounded-3xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#E3CCB8] dark:border-[#3B302B] p-5 sm:p-7 space-y-5 shadow-[0_2px_10px_rgba(51,48,46,0.04)]">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#F2DFCE] dark:bg-[#312621] border border-[#DFC7B2] dark:border-[#4A3D36] flex items-center justify-center text-[#990F3D] dark:text-[#F07A9E] shrink-0">
+              <HardDrive className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-serif text-lg sm:text-xl font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+                Google Drive PDF Library
+              </h2>
+              <p className="text-xs sm:text-sm text-[#66605C] dark:text-[#B8A89B] mt-0.5">
+                Browse your Google Drive folders and open PDF books directly from GitHub Pages.
+              </p>
+            </div>
+          </div>
+
+          {savedClientId && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#E6F4EA] dark:bg-emerald-950/50 border border-[#B7DFC2] dark:border-emerald-800/60 text-xs font-medium text-[#186A3B] dark:text-emerald-300 shrink-0">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Client ID saved
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={handleSaveClientId} className="space-y-3">
+          <label
+            htmlFor="google-oauth-client-id"
+            className="block text-xs font-semibold text-[#1A1817] dark:text-[#FFF1E5]"
+          >
+            Google OAuth Client ID (for GitHub Pages)
+          </label>
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <input
+              id="google-oauth-client-id"
+              type="text"
+              value={clientIdInput}
+              onChange={(e) => {
+                setClientIdInput(e.target.value);
+                if (clientIdMessage) setClientIdMessage(null);
+              }}
+              placeholder="Paste your Client ID (ends with .apps.googleusercontent.com)"
+              autoComplete="off"
+              spellCheck={false}
+              className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#FFF1E5] dark:bg-[#1A1513] border border-[#D8C1AD] dark:border-[#4A3D36] text-xs sm:text-sm font-mono text-[#1A1817] dark:text-[#FFF1E5] placeholder:font-sans placeholder:text-[#8A7E76] focus:outline-none focus:border-[#990F3D] dark:focus:border-[#E05A80]"
+            />
+            <button
+              type="submit"
+              className="min-h-[44px] px-5 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Save Client ID
+            </button>
+            {savedClientId && (
+              <button
+                type="button"
+                onClick={handleClearClientId}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] hover:bg-[#FCE8E6] dark:hover:bg-red-950/40 text-[#8A1C1C] dark:text-red-300 text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                Remove
+              </button>
+            )}
+          </div>
+          {clientIdMessage && (
+            <p className="text-xs font-medium text-[#186A3B] dark:text-emerald-300">
+              {clientIdMessage}
+            </p>
+          )}
+        </form>
+
+        <div className="rounded-xl bg-[#FFF1E5] dark:bg-[#1A1513] border border-[#E3CCB8] dark:border-[#3B302B] p-4 space-y-2.5 text-xs text-[#66605C] dark:text-[#B8A89B]">
+          <p className="font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+            One-time setup to enable Google Drive on GitHub Pages (free):
+          </p>
+          <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
+            <li>
+              Open{' '}
+              <a
+                href="https://console.cloud.google.com/apis/library/drive.googleapis.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#990F3D] dark:text-[#F07A9E] font-medium underline underline-offset-2 inline-flex items-center gap-0.5"
+              >
+                Google Drive API
+                <ExternalLink className="w-3 h-3" />
+              </a>{' '}
+              in Google Cloud Console (create a project if asked) and click <strong>Enable</strong>.
+            </li>
+            <li>
+              Go to{' '}
+              <a
+                href="https://console.cloud.google.com/apis/credentials"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#990F3D] dark:text-[#F07A9E] font-medium underline underline-offset-2 inline-flex items-center gap-0.5"
+              >
+                Credentials
+                <ExternalLink className="w-3 h-3" />
+              </a>{' '}
+              → <strong>Create Credentials → OAuth client ID → Web application</strong>.
+            </li>
+            <li>
+              Under <strong>Authorized JavaScript origins</strong>, click <strong>Add URI</strong>{' '}
+              and paste your site&apos;s origin:
+              <div className="mt-1.5 flex items-center gap-2">
+                <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#D8C1AD] dark:border-[#4A3D36] font-mono text-[11px] text-[#1A1817] dark:text-[#FFF1E5] truncate">
+                  {currentOrigin}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(currentOrigin);
+                    setCopiedOrigin(true);
+                    setTimeout(() => setCopiedOrigin(false), 1800);
+                  }}
+                  className="min-h-[32px] px-2.5 rounded-lg border border-[#D4BCA7] dark:border-[#4A3D36] bg-[#FFF7F0] dark:bg-[#241D1A] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#1A1817] dark:text-[#FFF1E5] text-[11px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  {copiedOrigin ? (
+                    <>
+                      <Check className="w-3 h-3 text-[#186A3B]" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      Copy
+                    </>
+                  )}
+                </button>
+              </div>
+            </li>
+            <li>
+              In <strong>OAuth consent screen → Audience</strong>, add your Gmail address under{' '}
+              <strong>Test users</strong>, then paste the Client ID above and tap{' '}
+              <strong>Save Client ID</strong>.
+            </li>
+          </ol>
+        </div>
+      </section>
+
       {/* Install on Phone (PWA) Section */}
       <section className="rounded-3xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#E3CCB8] dark:border-[#3B302B] p-5 sm:p-7 space-y-4 shadow-[0_2px_10px_rgba(51,48,46,0.04)]">
         <div className="flex items-start gap-3">
@@ -215,18 +405,6 @@ export function SettingsView({ hasApiKey }: SettingsViewProps) {
         <div className="pt-1">
           <PWAInstallButton variant="settings" />
         </div>
-      </section>
-
-      {/* Google Drive Availability Note */}
-      <section className="rounded-2xl bg-[#FFF7F0]/70 dark:bg-[#241D1A]/70 border border-[#E3CCB8] dark:border-[#3B302B] p-4 sm:p-5 flex items-start gap-3 text-xs text-[#66605C] dark:text-[#B8A89B]">
-        <HardDrive className="w-4 h-4 text-[#8A7E76] shrink-0 mt-0.5" />
-        <p className="leading-relaxed">
-          <strong className="text-[#1A1817] dark:text-[#FFF1E5]">About Google Drive:</strong>{' '}
-          Google Drive sign-in is disabled in the standalone GitHub Pages version because it
-          requires an authorized AI Studio OAuth origin. Use <strong>Open Local PDF</strong> or{' '}
-          <strong>Sample Book</strong> in your Library — all opened PDFs, bookmarks, and cached
-          translations stay saved privately on your device.
-        </p>
       </section>
     </div>
   );

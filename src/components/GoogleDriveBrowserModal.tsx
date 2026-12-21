@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   ChevronRight,
+  Copy,
+  ExternalLink,
   FileText,
   FileUp,
   Folder,
@@ -13,18 +16,24 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import {
   downloadDrivePdfFile,
   DriveAuthExpiredError,
+  isGoogleDriveSignInConfigured,
   listDriveItems,
+  type DriveAccountUser,
   type DriveBrowseScope,
   type DriveItem,
 } from '../services/googleDrive';
+import {
+  getGoogleClientId,
+  setGoogleClientId,
+  subscribeGoogleClientIdChange,
+} from '../services/apiKeyStore';
 
 interface GoogleDriveBrowserModalProps {
   open: boolean;
-  user: User | null;
+  user: DriveAccountUser | null;
   accessToken: string | null;
   isSigningIn: boolean;
   authError: string | null;
@@ -78,8 +87,29 @@ export function GoogleDriveBrowserModal({
   const [listError, setListError] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadPercent, setDownloadPercent] = useState<number>(0);
+  const [clientIdInput, setClientIdInput] = useState<string>(() => getGoogleClientId());
+  const [driveConfigured, setDriveConfigured] = useState<boolean>(() =>
+    isGoogleDriveSignInConfigured()
+  );
+  const [editingClientId, setEditingClientId] = useState<boolean>(false);
+  const [copiedOrigin, setCopiedOrigin] = useState<boolean>(false);
 
   const requestSeqRef = useRef(0);
+
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  useEffect(() => {
+    const sync = () => {
+      setClientIdInput(getGoogleClientId());
+      setDriveConfigured(isGoogleDriveSignInConfigured());
+    };
+    const unsub = subscribeGoogleClientIdChange(sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      unsub();
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
 
   const currentFolderId = folderPath.length > 0 ? folderPath[folderPath.length - 1].id : null;
 
@@ -263,93 +293,235 @@ export function GoogleDriveBrowserModal({
           {!accessToken ? (
             /* Signed-out or Reload-Reconnect Google Drive Screen */
             <div className="space-y-5">
-              <div className="rounded-2xl border border-[#E3CCB8] dark:border-[#3B302B] bg-[#FFF1E5] dark:bg-[#1A1513] p-6 text-center space-y-4">
-                <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#DFC7B2] dark:border-[#4A3D36] flex items-center justify-center shadow-xs">
-                  <HardDrive className="w-6 h-6 text-[#990F3D] dark:text-[#F07A9E]" />
-                </div>
-                <div className="space-y-1.5 max-w-md mx-auto">
-                  <h3 className="font-serif text-lg font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
-                    {user ? 'Reconnect Google Drive' : 'Connect Google Drive'}
-                  </h3>
-                  {user ? (
-                    <p className="text-xs sm:text-sm text-[#4D4744] dark:text-[#C9B7A8] leading-relaxed">
-                      Signed in as{' '}
-                      <span className="font-medium text-[#1A1817] dark:text-[#FFF1E5]">
-                        {user.email || user.displayName}
-                      </span>
-                      . For security, Google refreshes Drive access after a page reload.
+              {!driveConfigured || editingClientId ? (
+                <div className="rounded-2xl border border-[#E3CCB8] dark:border-[#3B302B] bg-[#FFF1E5] dark:bg-[#1A1513] p-5 sm:p-6 space-y-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#DFC7B2] dark:border-[#4A3D36] flex items-center justify-center shrink-0">
+                      <HardDrive className="w-5 h-5 text-[#990F3D] dark:text-[#F07A9E]" />
+                    </div>
+                    <div>
+                      <h3 className="font-serif text-lg font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+                        Connect Google Drive on This Website
+                      </h3>
+                      <p className="text-xs sm:text-sm text-[#4D4744] dark:text-[#C9B7A8] mt-0.5 leading-relaxed">
+                        Because this site is hosted on your own GitHub Pages address, Google asks
+                        for a free personal <strong>Google OAuth Client ID</strong> (one-time setup,
+                        saved only in this browser).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#E3CCB8] dark:border-[#3B302B] p-4 space-y-2.5 text-xs text-[#4D4744] dark:text-[#C9B7A8]">
+                    <p className="font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+                      Quick 4-step setup:
                     </p>
-                  ) : (
-                    <p className="text-xs sm:text-sm text-[#4D4744] dark:text-[#C9B7A8] leading-relaxed">
-                      Sign in with Google to browse your Drive folders and open PDF books directly.
+                    <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
+                      <li>
+                        Open{' '}
+                        <a
+                          href="https://console.cloud.google.com/apis/library/drive.googleapis.com"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[#990F3D] dark:text-[#F07A9E] font-medium underline underline-offset-2 inline-flex items-center gap-0.5"
+                        >
+                          Google Drive API
+                          <ExternalLink className="w-3 h-3" />
+                        </a>{' '}
+                        and click <strong>Enable</strong>.
+                      </li>
+                      <li>
+                        Go to{' '}
+                        <a
+                          href="https://console.cloud.google.com/apis/credentials"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[#990F3D] dark:text-[#F07A9E] font-medium underline underline-offset-2 inline-flex items-center gap-0.5"
+                        >
+                          Credentials
+                          <ExternalLink className="w-3 h-3" />
+                        </a>{' '}
+                        → <strong>Create Credentials → OAuth client ID → Web application</strong>.
+                      </li>
+                      <li>
+                        Under <strong>Authorized JavaScript origins</strong>, add this exact URL:
+                        <div className="mt-1.5 flex items-center gap-2">
+                          <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#FFF1E5] dark:bg-[#1A1513] border border-[#D8C1AD] dark:border-[#4A3D36] font-mono text-[11px] text-[#1A1817] dark:text-[#FFF1E5] truncate">
+                            {currentOrigin}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(currentOrigin);
+                              setCopiedOrigin(true);
+                              setTimeout(() => setCopiedOrigin(false), 1800);
+                            }}
+                            className="min-h-[32px] px-2.5 rounded-lg border border-[#D4BCA7] dark:border-[#4A3D36] bg-[#FFF1E5] dark:bg-[#1A1513] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#1A1817] dark:text-[#FFF1E5] text-[11px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            {copiedOrigin ? (
+                              <>
+                                <Check className="w-3 h-3 text-[#186A3B]" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                Copy
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </li>
+                      <li>
+                        Under <strong>OAuth consent screen → Audience</strong>, add your Gmail as a{' '}
+                        <strong>Test user</strong>, then paste your Client ID below.
+                      </li>
+                    </ol>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      setGoogleClientId(clientIdInput);
+                      setEditingClientId(false);
+                    }}
+                    className="space-y-2.5"
+                  >
+                    <label
+                      htmlFor="modal-google-client-id"
+                      className="block text-xs font-semibold text-[#1A1817] dark:text-[#FFF1E5]"
+                    >
+                      Google OAuth Client ID
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        id="modal-google-client-id"
+                        type="text"
+                        value={clientIdInput}
+                        onChange={(e) => setClientIdInput(e.target.value)}
+                        placeholder="xxxx-xxxx.apps.googleusercontent.com"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#D8C1AD] dark:border-[#4A3D36] text-xs font-mono text-[#1A1817] dark:text-[#FFF1E5] placeholder:font-sans placeholder:text-[#8A7E76] focus:outline-none focus:border-[#990F3D] dark:focus:border-[#E05A80]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!clientIdInput.trim()}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] text-[#FFF7F0] text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        Save &amp; Continue
+                      </button>
+                      {editingClientId && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingClientId(false)}
+                          className="min-h-[42px] px-3.5 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] text-xs font-medium text-[#4D4744] dark:text-[#C9B7A8] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-[#E3CCB8] dark:border-[#3B302B] bg-[#FFF1E5] dark:bg-[#1A1513] p-6 text-center space-y-4">
+                  <div className="w-12 h-12 mx-auto rounded-2xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#DFC7B2] dark:border-[#4A3D36] flex items-center justify-center shadow-xs">
+                    <HardDrive className="w-6 h-6 text-[#990F3D] dark:text-[#F07A9E]" />
+                  </div>
+                  <div className="space-y-1.5 max-w-md mx-auto">
+                    <h3 className="font-serif text-lg font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+                      {user ? 'Reconnect Google Drive' : 'Connect Google Drive'}
+                    </h3>
+                    {user ? (
+                      <p className="text-xs sm:text-sm text-[#4D4744] dark:text-[#C9B7A8] leading-relaxed">
+                        Signed in as{' '}
+                        <span className="font-medium text-[#1A1817] dark:text-[#FFF1E5]">
+                          {user.email || user.displayName}
+                        </span>
+                        . For security, Google refreshes Drive access after a page reload.
+                      </p>
+                    ) : (
+                      <p className="text-xs sm:text-sm text-[#4D4744] dark:text-[#C9B7A8] leading-relaxed">
+                        Sign in with Google to browse your Drive folders and open PDF books directly.
+                      </p>
+                    )}
+                  </div>
+
+                  {authError && (
+                    <p className="text-xs text-[#B91C1C] dark:text-red-400 max-w-md mx-auto">
+                      {authError}
                     </p>
                   )}
-                </div>
 
-                {authError && (
-                  <p className="text-xs text-[#B91C1C] dark:text-red-400 max-w-md mx-auto">
-                    {authError}
-                  </p>
-                )}
-
-                <div className="flex flex-col items-center gap-2.5 pt-1">
-                  {/* Official Google Sign-In Button Styling */}
-                  <button
-                    type="button"
-                    disabled={isSigningIn}
-                    onClick={() => void onSignIn(false)}
-                    className="inline-flex items-center justify-center gap-3 min-h-[46px] px-5 py-2.5 rounded-full bg-white hover:bg-[#FAF5F0] text-[#1f1f1f] border border-[#747775] shadow-xs text-sm font-medium transition-colors cursor-pointer disabled:opacity-60"
-                  >
-                    {isSigningIn ? (
-                      <Loader2 className="w-5 h-5 animate-spin text-[#4285F4]" />
-                    ) : (
-                      <svg
-                        version="1.1"
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 48 48"
-                        className="w-5 h-5 shrink-0 block"
-                        aria-hidden="true"
-                      >
-                        <path
-                          fill="#EA4335"
-                          d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                        />
-                        <path
-                          fill="#4285F4"
-                          d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                        />
-                        <path
-                          fill="#FBBC05"
-                          d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                        />
-                        <path
-                          fill="#34A853"
-                          d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                        />
-                        <path fill="none" d="M0 0h48v48H0z" />
-                      </svg>
-                    )}
-                    <span>
-                      {isSigningIn
-                        ? 'Connecting...'
-                        : user
-                          ? 'Continue with Google'
-                          : 'Sign in with Google'}
-                    </span>
-                  </button>
-
-                  {user && (
+                  <div className="flex flex-col items-center gap-2.5 pt-1">
+                    {/* Official Google Sign-In Button Styling */}
                     <button
                       type="button"
                       disabled={isSigningIn}
-                      onClick={() => void onSignIn(true)}
-                      className="text-xs font-medium text-[#66605C] dark:text-[#B8A89B] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                      onClick={() => void onSignIn(false)}
+                      className="inline-flex items-center justify-center gap-3 min-h-[46px] px-5 py-2.5 rounded-full bg-white hover:bg-[#FAF5F0] text-[#1f1f1f] border border-[#747775] shadow-xs text-sm font-medium transition-colors cursor-pointer disabled:opacity-60"
                     >
-                      Use another Google account
+                      {isSigningIn ? (
+                        <Loader2 className="w-5 h-5 animate-spin text-[#4285F4]" />
+                      ) : (
+                        <svg
+                          version="1.1"
+                          xmlns="http://www.w3.org/2000/svg"
+                          viewBox="0 0 48 48"
+                          className="w-5 h-5 shrink-0 block"
+                          aria-hidden="true"
+                        >
+                          <path
+                            fill="#EA4335"
+                            d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                          />
+                          <path
+                            fill="#4285F4"
+                            d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                          />
+                          <path fill="none" d="M0 0h48v48H0z" />
+                        </svg>
+                      )}
+                      <span>
+                        {isSigningIn
+                          ? 'Connecting...'
+                          : user
+                            ? 'Continue with Google'
+                            : 'Sign in with Google'}
+                      </span>
                     </button>
-                  )}
+
+                    <div className="flex flex-wrap items-center justify-center gap-4">
+                      {user && (
+                        <button
+                          type="button"
+                          disabled={isSigningIn}
+                          onClick={() => void onSignIn(true)}
+                          className="text-xs font-medium text-[#66605C] dark:text-[#B8A89B] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                        >
+                          Use another Google account
+                        </button>
+                      )}
+                      {getGoogleClientId() && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingClientId(true)}
+                          className="text-xs text-[#7A7069] dark:text-[#9E8F83] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer"
+                        >
+                          Change OAuth Client ID
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="flex items-center justify-between gap-3 pt-1 border-t border-[#EAD7C6] dark:border-[#3B302B]">
                 <span className="text-xs text-[#66605C] dark:text-[#B8A89B]">

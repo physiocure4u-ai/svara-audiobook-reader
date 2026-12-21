@@ -58,8 +58,14 @@ Svara works like an installed app on your home screen (full screen, no browser a
 
 ---
 
-## Opening Books
+## Opening Books (Google Drive, Local PDF, or Sample Book)
 
-- **Open Local PDF:** Pick any PDF file stored on your phone or computer (or drag and drop it onto the Library page). Your books, bookmarks, and Hindi translations stay saved privately inside your browser.
+- **Open from Google Drive:** Works on GitHub Pages too! Because GitHub Pages uses your own web address (`https://<your-username>.github.io`), Google asks for a free one-time **Google OAuth Client ID**:
+  1. Open [Google Drive API in Google Cloud Console](https://console.cloud.google.com/apis/library/drive.googleapis.com), select/create a project, and click **Enable**.
+  2. Go to [APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials), click **Create Credentials → OAuth client ID**, and choose **Web application**.
+  3. Under **Authorized JavaScript origins**, click **Add URI** and add `https://<your-github-username>.github.io` (without the repo name at the end — the app also shows a one-click **Copy** button with the exact address).
+  4. Go to **OAuth consent screen → Audience** and add your Gmail address under **Test users**.
+  5. Copy the generated **Client ID** (ends with `.apps.googleusercontent.com`), paste it into **Settings → Google Drive PDF Library** (or right inside the **Open from Google Drive** popup), and tap **Save**.
+  6. Tap **Sign in with Google** to browse your Google Drive folders and open PDFs directly!
+- **Open Local PDF:** Pick any PDF file stored on your phone or computer (or drag and drop it onto the Library page). On Android and iPhone, the system file picker can also select PDFs straight from your Google Drive app.
 - **Sample Book:** Tap **Sample Book** in the Library to test narration and translation right away.
-- **Google Drive:** Disabled in the standalone GitHub Pages version because Google Drive sign-in requires an authorized AI Studio host.
