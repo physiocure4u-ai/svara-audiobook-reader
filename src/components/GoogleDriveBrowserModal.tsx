@@ -42,7 +42,7 @@ interface GoogleDriveBrowserModalProps {
   onSignOut: () => Promise<void>;
   onAuthExpired: () => void;
   onOpenLocalPicker: () => void;
-  onFileDownloaded: (file: File) => void;
+  onFileDownloaded: (file: File, driveFileId: string) => void;
 }
 
 interface FolderCrumb {
@@ -241,7 +241,7 @@ export function GoogleDriveBrowserModal({
       );
       setDownloadingId(null);
       onClose();
-      onFileDownloaded(pdfFile);
+      onFileDownloaded(pdfFile, driveFile.id);
     } catch (err: any) {
       setDownloadingId(null);
       if (err instanceof DriveAuthExpiredError || err?.isUnauthorized) {
@@ -273,7 +273,7 @@ export function GoogleDriveBrowserModal({
               <h2 className="font-serif text-lg font-semibold text-[#1A1817] dark:text-[#FFF1E5] truncate">
                 Open a Book
               </h2>
-              <p className="text-xs text-[#66605C] dark:text-[#B8A89B] truncate">
+              <p className="text-xs text-[#4A433E] dark:text-[#D2C4B8] truncate">
                 Browse Google Drive folders or choose a local PDF
               </p>
             </div>
@@ -282,7 +282,7 @@ export function GoogleDriveBrowserModal({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#66605C] dark:text-[#B8A89B] inline-flex items-center justify-center cursor-pointer"
+            className="min-h-[40px] min-w-[40px] rounded-xl hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#4A433E] dark:text-[#D2C4B8] inline-flex items-center justify-center cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -440,8 +440,9 @@ export function GoogleDriveBrowserModal({
                         . For security, Google refreshes Drive access after a page reload.
                       </p>
                     ) : (
-                      <p className="text-xs sm:text-sm text-[#4D4744] dark:text-[#C9B7A8] leading-relaxed">
-                        Sign in with Google to browse your Drive folders and open PDF books directly.
+                      <p className="text-xs sm:text-sm text-[#3A3430] dark:text-[#DFD2C7] leading-relaxed">
+                        Sign in with Google to browse your Drive folders, open PDF books, and sync
+                        your reading spot across devices.
                       </p>
                     )}
                   </div>
@@ -504,7 +505,7 @@ export function GoogleDriveBrowserModal({
                           type="button"
                           disabled={isSigningIn}
                           onClick={() => void onSignIn(true)}
-                          className="text-xs font-medium text-[#66605C] dark:text-[#B8A89B] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                          className="text-xs font-medium text-[#4A433E] dark:text-[#D2C4B8] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer disabled:opacity-50"
                         >
                           Use another Google account
                         </button>
@@ -513,7 +514,7 @@ export function GoogleDriveBrowserModal({
                         <button
                           type="button"
                           onClick={() => setEditingClientId(true)}
-                          className="text-xs text-[#7A7069] dark:text-[#9E8F83] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer"
+                          className="text-xs text-[#4A433E] dark:text-[#D2C4B8] hover:text-[#990F3D] dark:hover:text-[#F07A9E] underline underline-offset-2 cursor-pointer"
                         >
                           Change OAuth Client ID
                         </button>
@@ -524,7 +525,7 @@ export function GoogleDriveBrowserModal({
               )}
 
               <div className="flex items-center justify-between gap-3 pt-1 border-t border-[#EAD7C6] dark:border-[#3B302B]">
-                <span className="text-xs text-[#66605C] dark:text-[#B8A89B]">
+                <span className="text-xs text-[#4A433E] dark:text-[#D2C4B8]">
                   Or open a PDF stored directly on your device
                 </span>
                 <button
@@ -782,12 +783,12 @@ export function GoogleDriveBrowserModal({
                               <p className="text-sm font-medium text-[#1A1817] dark:text-[#FFF1E5] truncate">
                                 {item.name}
                               </p>
-                              <p className="text-[11px] text-[#66605C] dark:text-[#A59487]">
+                              <p className="text-[11px] text-[#4A433E] dark:text-[#D2C4B8]">
                                 Folder{item.modifiedTime ? ` · ${formatDate(item.modifiedTime)}` : ''}
                               </p>
                             </div>
                           </div>
-                          <ChevronRight className="w-4 h-4 text-[#8A7E76] shrink-0" />
+                          <ChevronRight className="w-4 h-4 text-[#4A433E] dark:text-[#D2C4B8] shrink-0" />
                         </button>
                       );
                     }
@@ -811,7 +812,7 @@ export function GoogleDriveBrowserModal({
                               {item.name}
                             </p>
                             {meta && (
-                              <p className="text-[11px] font-mono tabular-nums text-[#66605C] dark:text-[#A59487] mt-0.5">
+                              <p className="text-[11px] font-mono tabular-nums text-[#4A433E] dark:text-[#D2C4B8] mt-0.5">
                                 {meta}
                               </p>
                             )}
@@ -857,7 +858,7 @@ export function GoogleDriveBrowserModal({
 
               {/* Local Device Alternative Footer */}
               <div className="flex items-center justify-between gap-3 pt-3 border-t border-[#EAD7C6] dark:border-[#3B302B]">
-                <span className="text-xs text-[#66605C] dark:text-[#B8A89B]">
+                <span className="text-xs text-[#4A433E] dark:text-[#D2C4B8]">
                   Prefer a file saved on your phone or computer?
                 </span>
                 <button

@@ -1,14 +1,18 @@
 import React, { useRef, useState } from 'react';
-import { BookOpen, FileUp, HardDrive, Play, Trash2 } from 'lucide-react';
+import { BookOpen, Cloud, FileUp, HardDrive, Loader2, Play, Trash2 } from 'lucide-react';
 import type { BookSummaryItem } from '../types/audiobook';
 import { BookCover } from './BookCover';
 import type { PdfParseProgress } from '../services/pdfParser';
+import type { SyncedBookProgress } from '../services/googleDrive';
 
 interface LibraryViewProps {
   books: BookSummaryItem[];
   activeBookId: string | null;
   parseProgress: PdfParseProgress | null;
   isDriveConnected: boolean;
+  remoteResumeOffer?: SyncedBookProgress | null;
+  isResumingRemote?: boolean;
+  onResumeRemoteBook?: (remote: SyncedBookProgress) => void;
   onOpenGoogleDrive: () => void;
   onSelectPdfFile: (file: File) => void;
   onLoadSampleBook: () => void;
@@ -21,6 +25,9 @@ export function LibraryView({
   activeBookId,
   parseProgress,
   isDriveConnected,
+  remoteResumeOffer,
+  isResumingRemote,
+  onResumeRemoteBook,
   onOpenGoogleDrive,
   onSelectPdfFile,
   onLoadSampleBook,
@@ -80,16 +87,16 @@ export function LibraryView({
           <h1 className="font-serif text-2xl sm:text-3xl font-semibold tracking-tight text-[#1A1817] dark:text-[#FFF1E5]">
             Your Audiobooks
           </h1>
-          <p className="text-sm text-[#66605C] dark:text-[#B8A89B] mt-0.5">
+          <p className="text-sm text-[#4A433E] dark:text-[#D2C4B8] mt-0.5">
             Open any PDF to listen in English or Hindi.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={onOpenGoogleDrive}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+            className="col-span-2 sm:col-span-1 min-h-[46px] sm:min-h-[44px] px-4 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
           >
             <HardDrive className="w-4 h-4 shrink-0" />
             <span>{isDriveConnected ? 'Google Drive' : 'Open from Google Drive'}</span>
@@ -97,15 +104,15 @@ export function LibraryView({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] bg-[#FFF7F0] dark:bg-[#241D1A] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#1A1817] dark:text-[#FFF1E5] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] bg-[#FFF7F0] dark:bg-[#241D1A] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] text-[#1A1817] dark:text-[#FFF1E5] text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <FileUp className="w-4 h-4 shrink-0" />
-            <span>Open Local PDF</span>
+            <span>Local PDF</span>
           </button>
           <button
             type="button"
             onClick={onLoadSampleBook}
-            className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFC7B2] dark:border-[#3B302B] hover:bg-[#FFF7F0] dark:hover:bg-[#241D1A] text-[#4D4744] dark:text-[#D8C7B8] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#DFC7B2] dark:border-[#3B302B] hover:bg-[#FFF7F0] dark:hover:bg-[#241D1A] text-[#3A3430] dark:text-[#E6D6C8] text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <BookOpen className="w-4 h-4 shrink-0" />
             <span>Sample Book</span>
@@ -113,20 +120,58 @@ export function LibraryView({
         </div>
       </section>
 
+      {/* Resume From Another Device (Google Drive Sync) */}
+      {remoteResumeOffer && onResumeRemoteBook && (
+        <section className="rounded-2xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#990F3D]/35 dark:border-[#E05A80]/45 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 shadow-[0_2px_8px_rgba(51,48,46,0.05)]">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#990F3D]/10 dark:bg-[#E05A80]/15 flex items-center justify-center text-[#990F3D] dark:text-[#F07A9E] shrink-0">
+              <Cloud className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-[#1A1817] dark:text-[#FFF1E5] truncate">
+                Continue &ldquo;{remoteResumeOffer.title}&rdquo; from Google Drive
+              </p>
+              <p className="text-xs text-[#4A433E] dark:text-[#D2C4B8] mt-0.5">
+                Synced at Page {remoteResumeOffer.pageNumber} ·{' '}
+                {remoteResumeOffer.language === 'hi' ? 'Hindi' : 'English'} ·{' '}
+                {remoteResumeOffer.speed}x
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isResumingRemote}
+            onClick={() => onResumeRemoteBook(remoteResumeOffer)}
+            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#990F3D] hover:bg-[#7D0C31] dark:bg-[#C42B5B] dark:hover:bg-[#D63B6C] text-[#FFF7F0] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            {isResumingRemote ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Play className="w-3.5 h-3.5 fill-current" />
+            )}
+            <span>{isResumingRemote ? 'Opening...' : 'Open & Resume'}</span>
+          </button>
+        </section>
+      )}
+
       {/* Active PDF Extraction Progress */}
       {parseProgress && (
         <section className="rounded-2xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#E3CCB8] dark:border-[#3B302B] p-5 space-y-3 shadow-[0_1px_3px_rgba(51,48,46,0.05)]">
-          <div className="flex items-center justify-between text-sm">
+          <div className="flex items-center justify-between text-sm gap-3">
             <span className="font-medium text-[#1A1817] dark:text-[#FFF1E5]">
-              {parseProgress.stage === 'pages'
-                ? `Preparing page ${parseProgress.currentPage} of ${parseProgress.totalPages}...`
-                : parseProgress.stage === 'cover'
-                  ? 'Rendering book cover...'
-                  : parseProgress.stage === 'outline'
-                    ? 'Detecting chapters...'
-                    : 'Opening your audiobook...'}
+              {parseProgress.detail
+                ? parseProgress.detail
+                : parseProgress.stage === 'ocr'
+                  ? `Recognising scanned page ${parseProgress.currentPage} of ${parseProgress.totalPages}...`
+                  : parseProgress.stage === 'pages'
+                    ? `Preparing page ${parseProgress.currentPage} of ${parseProgress.totalPages}...`
+                    : parseProgress.stage === 'cover'
+                      ? 'Rendering book cover...'
+                      : parseProgress.stage === 'outline'
+                        ? 'Detecting chapters...'
+                        : 'Opening your audiobook...'}
             </span>
-            <span className="font-mono text-xs tabular-nums text-[#66605C] dark:text-[#B8A89B]">
+            <span className="font-mono text-xs tabular-nums text-[#4A433E] dark:text-[#D2C4B8] shrink-0">
               {parseProgress.percent}%
             </span>
           </div>
@@ -149,7 +194,7 @@ export function LibraryView({
             <h2 className="font-serif text-xl font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
               Your shelf is ready
             </h2>
-            <p className="text-sm text-[#66605C] dark:text-[#B8A89B]">
+            <p className="text-sm text-[#4A433E] dark:text-[#D2C4B8]">
               Choose a PDF from Google Drive, open a local file from your device, or try the sample
               book above.
             </p>
@@ -164,7 +209,7 @@ export function LibraryView({
             <h2 className="font-serif text-lg sm:text-xl font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
               Continue Listening
             </h2>
-            <span className="text-xs font-mono tabular-nums text-[#66605C] dark:text-[#A59487]">
+            <span className="text-xs font-mono tabular-nums text-[#4A433E] dark:text-[#D2C4B8]">
               {books.length} {books.length === 1 ? 'title' : 'titles'} in library
             </span>
           </div>
@@ -197,7 +242,7 @@ export function LibraryView({
 
                 <div className="flex-1 min-w-0 w-full space-y-4">
                   <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#66605C] dark:text-[#B8A89B] tabular-nums">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#4A433E] dark:text-[#D2C4B8] tabular-nums">
                       <span>
                         Page {featuredBook.bookmark.pageNumber} of {featuredBook.totalPages}
                       </span>
@@ -210,7 +255,7 @@ export function LibraryView({
                       {featuredBook.title}
                     </h3>
                     {featuredBook.author && featuredBook.author !== 'Unknown Author' && (
-                      <p className="text-sm text-[#66605C] dark:text-[#B8A89B] truncate">
+                      <p className="text-sm text-[#4A433E] dark:text-[#D2C4B8] truncate">
                         {featuredBook.author}
                       </p>
                     )}
@@ -226,11 +271,11 @@ export function LibraryView({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 pt-1">
+                  <div className="flex items-center gap-2.5 pt-1">
                     <button
                       type="button"
                       onClick={() => onOpenBook(featuredBook.id)}
-                      className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#262A33] hover:bg-[#17191F] dark:bg-[#FFF1E5] dark:hover:bg-[#F2DFCE] text-[#FFF7F0] dark:text-[#1A1817] text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="flex-1 sm:flex-none min-h-[46px] sm:min-h-[44px] px-5 py-2.5 rounded-xl bg-[#262A33] hover:bg-[#17191F] dark:bg-[#FFF1E5] dark:hover:bg-[#F2DFCE] text-[#FFF7F0] dark:text-[#1A1817] text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Play className="w-4 h-4 fill-current shrink-0" />
                       <span>Resume Listening</span>
@@ -239,7 +284,7 @@ export function LibraryView({
                       type="button"
                       onClick={() => setPendingDelete(featuredBook)}
                       aria-label={`Remove ${featuredBook.title} from library`}
-                      className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-[#7A7069] hover:text-[#B91C1C] dark:hover:text-red-400 hover:bg-[#F2DFCE] dark:hover:bg-[#312824] transition-colors cursor-pointer"
+                      className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-xl text-[#4A433E] dark:text-[#D2C4B8] hover:text-[#B91C1C] dark:hover:text-red-400 hover:bg-[#F2DFCE] dark:hover:bg-[#312824] transition-colors cursor-pointer"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -287,9 +332,9 @@ export function LibraryView({
                       type="button"
                       onClick={() => setPendingDelete(book)}
                       aria-label={`Remove ${book.title}`}
-                      className="absolute top-2 right-2 w-9 h-9 rounded-full bg-[#1A1817]/70 hover:bg-[#B91C1C] text-[#FFF1E5] backdrop-blur-xs opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity inline-flex items-center justify-center cursor-pointer"
+                      className="absolute top-2 right-2 w-10 h-10 rounded-full bg-[#1A1817]/75 hover:bg-[#B91C1C] text-[#FFF1E5] backdrop-blur-xs opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity inline-flex items-center justify-center cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
 
@@ -309,7 +354,7 @@ export function LibraryView({
                     <h3 className="font-serif text-sm sm:text-[15px] font-semibold text-[#1A1817] dark:text-[#FFF1E5] line-clamp-2 leading-snug group-hover:text-[#990F3D] dark:group-hover:text-[#F07A9E] transition-colors">
                       {book.title}
                     </h3>
-                    <p className="text-xs text-[#66605C] dark:text-[#B8A89B] tabular-nums">
+                    <p className="text-xs text-[#4A433E] dark:text-[#D2C4B8] tabular-nums">
                       Page {book.bookmark.pageNumber}/{book.totalPages} ·{' '}
                       {book.bookmark.language === 'hi' ? 'Hindi' : 'English'}
                     </p>
@@ -332,7 +377,7 @@ export function LibraryView({
             <h3 className="font-serif text-lg font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
               Remove from library?
             </h3>
-            <p className="text-sm text-[#4D4744] dark:text-[#C9B7A8]">
+            <p className="text-sm text-[#3A3430] dark:text-[#DFD2C7]">
               “{pendingDelete.title}” and its saved bookmark will be removed from this browser.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">

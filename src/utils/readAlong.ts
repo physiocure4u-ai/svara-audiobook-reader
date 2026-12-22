@@ -1,182 +1,193 @@
 import type { NarrationSegment } from '../types/audiobook';
 
-export interface ReadAlongPhrase {
+export interface ReadAlongSentence {
   text: string;
   startChar: number;
   endChar: number;
   weight: number;
+  sentenceIndex: number;
 }
 
-const MAX_PHRASE_CHARS = 96;
-const MIN_SPLIT_CHARS = 38;
+const ABBREVIATIONS = new Set([
+  'mr',
+  'mrs',
+  'ms',
+  'dr',
+  'prof',
+  'sr',
+  'jr',
+  'st',
+  'vs',
+  'etc',
+  'eg',
+  'ie',
+  'fig',
+  'ch',
+  'no',
+  'vol',
+  'pp',
+  'rev',
+  'gen',
+  'col',
+  'lt',
+  'capt',
+  'sgt',
+  'jan',
+  'feb',
+  'mar',
+  'apr',
+  'jun',
+  'jul',
+  'aug',
+  'sep',
+  'sept',
+  'oct',
+  'nov',
+  'dec',
+]);
 
 /**
- * Computes approximate spoken duration weight for a phrase,
+ * Computes approximate spoken duration weight for a sentence,
  * accounting for natural narrator pauses at sentence & clause punctuation.
  */
-function computePhraseWeight(text: string): number {
+function computeSentenceWeight(text: string): number {
   const trimmed = text.trim();
   if (!trimmed) return 1;
   const coreChars = trimmed.replace(/\s+/g, '').length;
-  let pauseBonus = 0;
-  if (/[.!?।]["”’')]*$/.test(trimmed)) {
-    pauseBonus = 7;
-  } else if (/[,;:—–-]["”’')]*$/.test(trimmed)) {
-    pauseBonus = 3;
-  }
-  return Math.max(8, coreChars + pauseBonus);
+  const clausePauses = (trimmed.match(/[,;:—–]/g) || []).length * 3;
+  const endPause = /[.!?।]["”’')]*$/.test(trimmed) ? 8 : 2;
+  return Math.max(10, coreChars + clausePauses + endPause);
 }
 
 /**
- * Splits a single long sentence (> MAX_PHRASE_CHARS) into natural half-sentence / clause phrases
- * so the moving underline tracks roughly 1–2 readable lines at a time.
+ * Splits a paragraph cleanly into lossless sentences (English and Hindi `।`)
+ * without falsely splitting on common abbreviations ("Dr.", "Mr.", "e.g.") or decimals ("3.5").
+ * Concatenating `.text` reproduces the exact original paragraph string.
  */
-function splitLongSentenceIntoPhrases(sentence: string, baseOffset: number): ReadAlongPhrase[] {
-  if (sentence.length <= MAX_PHRASE_CHARS) {
-    return [
-      {
-        text: sentence,
-        startChar: baseOffset,
-        endChar: baseOffset + sentence.length,
-        weight: computePhraseWeight(sentence),
-      },
-    ];
-  }
+export function splitParagraphIntoSentences(paragraph: string): ReadAlongSentence[] {
+  if (!paragraph) return [];
 
-  // First try natural clause boundaries (commas, semicolons, colons, em/en dashes)
-  const clauseRegex = /[^,;:\u2014\u2013]+[,;:\u2014\u2013]*\s*/g;
-  const rawClauses: { text: string; offset: number }[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = clauseRegex.exec(sentence)) !== null) {
-    if (match[0].length > 0) {
-      rawClauses.push({ text: match[0], offset: baseOffset + match.index });
-    }
-  }
+  const sentences: ReadAlongSentence[] = [];
+  const len = paragraph.length;
+  let start = 0;
+  let i = 0;
 
-  // Merge tiny clauses with neighbors so we don't flicker on 2-word fragments
-  const mergedClauses: { text: string; offset: number }[] = [];
-  for (const clause of rawClauses) {
-    const prev = mergedClauses[mergedClauses.length - 1];
-    if (
-      prev &&
-      (prev.text.trim().length < MIN_SPLIT_CHARS ||
-        prev.text.length + clause.text.length <= MAX_PHRASE_CHARS)
-    ) {
-      prev.text += clause.text;
-    } else {
-      mergedClauses.push({ ...clause });
-    }
-  }
+  while (i < len) {
+    const ch = paragraph[i];
+    const isSentencePunct = ch === '.' || ch === '!' || ch === '?' || ch === '।';
 
-  // If a remaining clause is still long (no punctuation), split cleanly near word boundaries
-  const result: ReadAlongPhrase[] = [];
-  for (const clause of mergedClauses) {
-    if (clause.text.length <= MAX_PHRASE_CHARS) {
-      result.push({
-        text: clause.text,
-        startChar: clause.offset,
-        endChar: clause.offset + clause.text.length,
-        weight: computePhraseWeight(clause.text),
-      });
-      continue;
-    }
-
-    // Divide evenly into ~75-char balanced halves/thirds at word spaces
-    const partCount = Math.ceil(clause.text.length / 78);
-    const targetLen = Math.ceil(clause.text.length / partCount);
-    let cursor = 0;
-
-    while (cursor < clause.text.length) {
-      const remaining = clause.text.length - cursor;
-      if (remaining <= MAX_PHRASE_CHARS) {
-        const piece = clause.text.slice(cursor);
-        result.push({
-          text: piece,
-          startChar: clause.offset + cursor,
-          endChar: clause.offset + clause.text.length,
-          weight: computePhraseWeight(piece),
-        });
-        break;
+    if (isSentencePunct) {
+      // Skip ellipsis or repeated punctuation ("...", "?!")
+      let punctEnd = i;
+      while (
+        punctEnd + 1 < len &&
+        (paragraph[punctEnd + 1] === '.' ||
+          paragraph[punctEnd + 1] === '!' ||
+          paragraph[punctEnd + 1] === '?' ||
+          paragraph[punctEnd + 1] === '।')
+      ) {
+        punctEnd++;
       }
 
-      // Find nearest space to targetLen (between 55% and 115% of targetLen)
-      const ideal = cursor + targetLen;
-      const minCut = cursor + Math.floor(targetLen * 0.55);
-      const maxCut = Math.min(clause.text.length - 1, cursor + Math.ceil(targetLen * 1.15));
-
-      let splitAt = -1;
-      let bestDist = Infinity;
-      for (let i = minCut; i <= maxCut; i++) {
-        if (clause.text[i] === ' ') {
-          const dist = Math.abs(i - ideal);
-          if (dist < bestDist) {
-            bestDist = dist;
-            splitAt = i + 1;
+      // Check for decimal number (e.g. "3.5") or abbreviation (e.g. "Dr. Smith", "U.S.")
+      if (ch === '.' && punctEnd === i) {
+        const prevChar = i > 0 ? paragraph[i - 1] : '';
+        const nextChar = i + 1 < len ? paragraph[i + 1] : '';
+        if (/\d/.test(prevChar) && /\d/.test(nextChar)) {
+          i++;
+          continue;
+        }
+        // Check word immediately before period
+        const beforeSlice = paragraph.slice(start, i);
+        const wordMatch = beforeSlice.match(/([A-Za-z]+)$/);
+        if (wordMatch) {
+          const word = wordMatch[1].toLowerCase();
+          // Single-letter initial like "J. K. Rowling" or known abbreviation
+          if (
+            ABBREVIATIONS.has(word) ||
+            (word.length === 1 && /[A-Z]/.test(wordMatch[1]) && nextChar === ' ')
+          ) {
+            i++;
+            continue;
           }
         }
       }
-      if (splitAt <= cursor) {
-        // Fallback: next space or hard cap
-        const nextSpace = clause.text.indexOf(' ', cursor + MIN_SPLIT_CHARS);
-        splitAt = nextSpace > cursor ? nextSpace + 1 : Math.min(clause.text.length, cursor + MAX_PHRASE_CHARS);
+
+      // Consume closing quotes/brackets immediately after sentence punctuation
+      let end = punctEnd + 1;
+      while (end < len && /["”’')\]»]/.test(paragraph[end])) {
+        end++;
       }
 
-      const piece = clause.text.slice(cursor, splitAt);
-      result.push({
-        text: piece,
-        startChar: clause.offset + cursor,
-        endChar: clause.offset + splitAt,
-        weight: computePhraseWeight(piece),
+      // Must be followed by whitespace or end of paragraph to qualify as a true sentence break
+      if (end < len && !/\s/.test(paragraph[end])) {
+        i = end;
+        continue;
+      }
+
+      // Include trailing whitespace so concatenation is 100% lossless
+      while (end < len && /\s/.test(paragraph[end])) {
+        end++;
+      }
+
+      const piece = paragraph.slice(start, end);
+      if (piece.trim().length > 0) {
+        sentences.push({
+          text: piece,
+          startChar: start,
+          endChar: end,
+          weight: computeSentenceWeight(piece),
+          sentenceIndex: sentences.length,
+        });
+        start = end;
+      }
+      i = end;
+      continue;
+    }
+
+    i++;
+  }
+
+  if (start < len) {
+    const tail = paragraph.slice(start);
+    if (tail.trim().length > 0) {
+      sentences.push({
+        text: tail,
+        startChar: start,
+        endChar: len,
+        weight: computeSentenceWeight(tail),
+        sentenceIndex: sentences.length,
       });
-      cursor = splitAt;
+    } else if (sentences.length > 0) {
+      sentences[sentences.length - 1].text += tail;
+      sentences[sentences.length - 1].endChar = len;
     }
   }
 
-  return result;
-}
-
-/**
- * Splits a paragraph into contiguous, lossless read-along phrases (sentences or half-sentences)
- * whose concatenated `.text` reproduces the exact original paragraph string.
- */
-export function splitParagraphIntoReadAlongPhrases(paragraph: string): ReadAlongPhrase[] {
-  if (!paragraph) return [];
-
-  // Match English & Hindi (Devanagari purna viram '।') sentences while keeping trailing spaces intact
-  const sentenceRegex = /[^.!?।]+(?:[.!?।]+["”’')]*\s*|$)/g;
-  const phrases: ReadAlongPhrase[] = [];
-  let match: RegExpExecArray | null;
-
-  while ((match = sentenceRegex.exec(paragraph)) !== null) {
-    const raw = match[0];
-    if (!raw) continue;
-    const subPhrases = splitLongSentenceIntoPhrases(raw, match.index);
-    phrases.push(...subPhrases);
-  }
-
-  if (phrases.length === 0) {
+  if (sentences.length === 0) {
     return [
       {
         text: paragraph,
         startChar: 0,
         endChar: paragraph.length,
-        weight: computePhraseWeight(paragraph),
+        weight: computeSentenceWeight(paragraph),
+        sentenceIndex: 0,
       },
     ];
   }
 
-  return phrases;
+  return sentences;
 }
 
 export interface ActiveReadAlongLocation {
   paragraphIndex: number;
-  phraseIndex: number;
-  phrasesByParagraph: Map<number, ReadAlongPhrase[]>;
+  sentenceIndex: number;
+  sentencesByParagraph: Map<number, ReadAlongSentence[]>;
 }
 
 /**
- * Resolves which exact paragraph & sentence/half-sentence phrase on the current page
- * is being spoken right now based on playback progress (currentTime / duration).
+ * Resolves which exact paragraph & sentence on the current page is being spoken right now
+ * based on playback progress (currentTime / duration), including mid-paragraph starts.
  */
 export function resolveActiveReadAlongLocation(opts: {
   pageNumber: number;
@@ -187,6 +198,7 @@ export function resolveActiveReadAlongLocation(opts: {
 }): ActiveReadAlongLocation | null {
   const { pageNumber, displayedParagraphs, activeSegment, currentTime, duration } = opts;
   if (!activeSegment || activeSegment.pageNumber !== pageNumber) return null;
+  if (displayedParagraphs.length === 0) return null;
 
   const startP = Math.max(0, Math.min(displayedParagraphs.length - 1, activeSegment.paragraphIndex));
   const endP = Math.max(
@@ -194,74 +206,81 @@ export function resolveActiveReadAlongLocation(opts: {
     Math.min(displayedParagraphs.length - 1, activeSegment.endParagraphIndex ?? startP)
   );
 
-  if (displayedParagraphs.length === 0) return null;
-
   const rawProgress =
     duration > 0 && Number.isFinite(currentTime)
       ? Math.max(0, Math.min(0.9999, currentTime / duration))
       : 0;
 
-  const phrasesByParagraph = new Map<number, ReadAlongPhrase[]>();
+  const sentencesByParagraph = new Map<number, ReadAlongSentence[]>();
   interface WeightedEntry {
     paragraphIndex: number;
-    phraseIndex: number;
+    sentenceIndex: number;
     weight: number;
   }
   const timeline: WeightedEntry[] = [];
 
   if (startP === endP) {
     const paraText = displayedParagraphs[startP] || '';
-    const phrases = splitParagraphIntoReadAlongPhrases(paraText);
-    phrasesByParagraph.set(startP, phrases);
+    const sentences = splitParagraphIntoSentences(paraText);
+    sentencesByParagraph.set(startP, sentences);
 
-    // Handle long paragraphs that were split into multiple narration segments:
-    // find the exact phrase range belonging to `activeSegment.spokenText` if it's a sub-chunk.
-    let subStartPhrase = 0;
-    let subEndPhrase = phrases.length - 1;
+    let subStart = Math.max(
+      0,
+      Math.min(sentences.length - 1, activeSegment.startSentenceIndex ?? 0)
+    );
+    let subEnd = sentences.length - 1;
 
+    // Match sub-chunk if a long paragraph was split across multiple segments
     const spokenTrim = activeSegment.spokenText.trim();
-    if (spokenTrim.length > 0 && spokenTrim.length < paraText.length * 0.88) {
+    if (spokenTrim.length > 0 && spokenTrim.length < paraText.length * 0.9) {
       const probe = spokenTrim.slice(0, Math.min(36, spokenTrim.length)).toLowerCase();
       const lowerPara = paraText.toLowerCase();
-      const foundStart = lowerPara.indexOf(probe);
-      if (foundStart >= 0) {
-        const foundEnd = Math.min(paraText.length, foundStart + spokenTrim.length);
-        const startIdx = phrases.findIndex((ph) => ph.endChar > foundStart);
-        let endIdx = phrases.length - 1;
-        for (let i = phrases.length - 1; i >= 0; i--) {
-          if (phrases[i].startChar < foundEnd) {
+      const searchFrom = sentences[subStart]?.startChar ?? 0;
+      const foundStart = lowerPara.indexOf(probe, searchFrom);
+      const effectiveStart = foundStart >= 0 ? foundStart : lowerPara.indexOf(probe);
+      if (effectiveStart >= 0) {
+        const foundEnd = Math.min(paraText.length, effectiveStart + spokenTrim.length);
+        const startIdx = sentences.findIndex((s) => s.endChar > effectiveStart);
+        let endIdx = sentences.length - 1;
+        for (let i = sentences.length - 1; i >= 0; i--) {
+          if (sentences[i].startChar < foundEnd) {
             endIdx = i;
             break;
           }
         }
         if (startIdx >= 0 && endIdx >= startIdx) {
-          subStartPhrase = startIdx;
-          subEndPhrase = endIdx;
+          subStart = startIdx;
+          subEnd = endIdx;
         }
       }
     }
 
-    for (let i = subStartPhrase; i <= subEndPhrase; i++) {
+    for (let i = subStart; i <= subEnd; i++) {
       timeline.push({
         paragraphIndex: startP,
-        phraseIndex: i,
-        weight: phrases[i].weight,
+        sentenceIndex: i,
+        weight: sentences[i].weight,
       });
     }
   } else {
-    // Segment spans multiple paragraphs on this page — build one continuous weighted timeline
     for (let pIdx = startP; pIdx <= endP; pIdx++) {
       const paraText = displayedParagraphs[pIdx] || '';
-      const phrases = splitParagraphIntoReadAlongPhrases(paraText);
-      phrasesByParagraph.set(pIdx, phrases);
-      phrases.forEach((ph, idx) => {
-        const isLastInPara = idx === phrases.length - 1 && pIdx < endP;
+      const sentences = splitParagraphIntoSentences(paraText);
+      sentencesByParagraph.set(pIdx, sentences);
+
+      const firstSentIdx =
+        pIdx === startP
+          ? Math.max(0, Math.min(sentences.length - 1, activeSegment.startSentenceIndex ?? 0))
+          : 0;
+
+      for (let idx = firstSentIdx; idx < sentences.length; idx++) {
+        const isLastInPara = idx === sentences.length - 1 && pIdx < endP;
         timeline.push({
           paragraphIndex: pIdx,
-          phraseIndex: idx,
-          weight: ph.weight + (isLastInPara ? 9 : 0), // paragraph break breath pause
+          sentenceIndex: idx,
+          weight: sentences[idx].weight + (isLastInPara ? 9 : 0),
         });
-      });
+      }
     }
   }
 
@@ -283,7 +302,7 @@ export function resolveActiveReadAlongLocation(opts: {
 
   return {
     paragraphIndex: chosen.paragraphIndex,
-    phraseIndex: chosen.phraseIndex,
-    phrasesByParagraph,
+    sentenceIndex: chosen.sentenceIndex,
+    sentencesByParagraph,
   };
 }

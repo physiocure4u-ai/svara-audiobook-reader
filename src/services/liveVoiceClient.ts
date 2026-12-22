@@ -1,11 +1,11 @@
-import { Modality, type LiveServerMessage } from '@google/genai';
+import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import type { BookChapter, LanguageCode } from '../types/audiobook';
 import {
-  ALLOWED_VOICES,
-  formatGeminiBrowserError,
-  getGeminiClients,
-  LIVE_BOOK_TOOLS,
-} from './geminiBrowser';
+  buildLiveVoiceSystemInstruction,
+  DIRECT_LIVE_BOOK_TOOLS,
+  requireBrowserGeminiKey,
+  shouldUseDirectGemini,
+} from './directGemini';
 
 export type LiveConnectionState = 'disconnected' | 'connecting' | 'listening' | 'speaking' | 'error';
 
@@ -85,8 +85,9 @@ function base64ToFloat32Pcm24k(base64: string): Float32Array<ArrayBuffer> {
 }
 
 export class GeminiLiveVoiceClient {
-  private liveSession: any = null;
-  private isSessionOpen = false;
+  private ws: WebSocket | null = null;
+  private directSession: any = null;
+  private isSessionReady = false;
   private inputCtx: AudioContext | null = null;
   private outputCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
@@ -126,7 +127,9 @@ export class GeminiLiveVoiceClient {
     this.setState('connecting');
 
     try {
-      const { liveAi } = getGeminiClients();
+      // Check API key before requesting microphone when running directly (e.g., GitHub Pages)
+      const useDirect = shouldUseDirectGemini();
+      const apiKey = useDirect ? requireBrowserGeminiKey() : '';
 
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -147,158 +150,263 @@ export class GeminiLiveVoiceClient {
       await this.inputCtx.resume();
       await this.outputCtx.resume();
 
-      const safeVoice = ALLOWED_VOICES.has(voice) ? voice : 'Zephyr';
-      const chaptersList = Array.isArray(context.chapters)
-        ? context.chapters
-            .slice(0, 40)
-            .map((c) => `#${c.index}: "${c.title}" (pp. ${c.startPage}-${c.endPage})`)
-            .join('; ')
-        : 'None';
-
-      const totalP = Math.max(1, Number(context.totalPages || 1));
-      const curP = Math.max(1, Math.min(totalP, Number(context.currentPage || 1)));
-      const leftP = Math.max(0, totalP - curP);
-      const chapterCount = Array.isArray(context.chapters) ? context.chapters.length : 0;
-
-      const systemInstruction = `You are Kahaanibaaz, a calm, smart bilingual (English and Hindi) voice assistant & research companion inside a personal AI audiobook reader.
-CRITICAL RULES:
-- You are the conversational assistant, NOT the book narrator. When the user wants to read pages, translate pages and read them, pause, resume, jump pages, summarise, or explain the current passage, IMMEDIATELY call the matching tool.
-- For ANY factual/research question (e.g. "who is [person]?", "what does [concept] mean?", "what is this book about?", "how many sections are there?", "search about X"), call answer_book_question so Kahaanibaaz searches both the full book AND live Google Search and displays clickable sources on screen, then speak the returned answer clearly and concisely.
-- Never read long book passages yourself; call read_pages so the dedicated expressive audiobook engine handles continuous reading and bookmarks.
-- Respond concisely in the same language the user spoke (Hindi or English).
-- Current Book: "${String(context.bookTitle || 'No book open').slice(0, 120)}" by ${String(context.author || 'Unknown').slice(0, 80)}
-- Current Page: ${curP} of ${totalP} (${leftP} pages remaining)
-- Total Sections / Chapters: ${chapterCount || 1}
-- Active Narration Language: ${context.currentLanguage === 'hi' ? 'Hindi' : 'English'}
-- Original Book Language: ${context.bookLanguage === 'hi' ? 'Hindi' : 'English'}
-- Chapters: ${chaptersList}
-- Current Paragraph Preview: "${String(context.currentParagraphSnippet || '').slice(0, 450)}"`;
-
-      const session = await liveAi.live.connect({
-        model: 'gemini-4-live',
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: safeVoice },
-            },
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          tools: [{ functionDeclarations: LIVE_BOOK_TOOLS }],
-          systemInstruction,
-        },
-        callbacks: {
-          onopen: () => {
-            if (mySeq !== this.connectSeq) return;
-            this.isSessionOpen = true;
-            this.startMicStreaming();
-            this.setState('listening');
-          },
-          onmessage: (message: LiveServerMessage) => {
-            if (mySeq !== this.connectSeq) return;
-            const sc = message.serverContent;
-            if (sc?.inputTranscription?.text) {
-              this.onInputTranscript(sc.inputTranscription.text);
-            }
-            if (sc?.outputTranscription?.text) {
-              this.onOutputTranscript(sc.outputTranscription.text);
-            }
-            for (const part of sc?.modelTurn?.parts ?? []) {
-              if (part.inlineData?.data) {
-                this.setState('speaking');
-                this.enqueueOutputAudio(part.inlineData.data);
-              }
-            }
-            if (sc?.interrupted) {
-              this.flushOutputAudio();
-              this.setState('listening');
-            }
-            if (sc?.turnComplete) {
-              if (this.activeSources.size === 0) {
-                this.setState('listening');
-              }
-            }
-            if (message.toolCall?.functionCalls?.length) {
-              for (const call of message.toolCall.functionCalls) {
-                if (!call.id || !call.name) continue;
-                void this.handleIncomingToolCall({
-                  id: call.id,
-                  name: call.name,
-                  args: (call.args as Record<string, any>) || {},
-                });
-              }
-            }
-          },
-          onerror: (err: any) => {
-            if (mySeq !== this.connectSeq) return;
-            const formatted = formatGeminiBrowserError(err, 'tts');
-            this.setState('error', formatted.message || 'Gemini Live connection error');
-            this.disconnect(false);
-          },
-          onclose: () => {
-            if (mySeq !== this.connectSeq) return;
-            this.isSessionOpen = false;
-            if (this.state !== 'error') {
-              this.setState('disconnected');
-            }
-            this.cleanupAudio();
-          },
-        },
-      });
-
-      if (mySeq !== this.connectSeq) {
-        try {
-          session.close();
-        } catch {
-          // ignore
-        }
-        return;
-      }
-
-      this.liveSession = session;
-      if (!this.isSessionOpen) {
-        this.isSessionOpen = true;
-        this.startMicStreaming();
-        this.setState('listening');
+      if (useDirect) {
+        await this.connectDirectBrowserLive(apiKey, context, voice, mySeq);
+      } else {
+        this.connectServerProxyLive(context, voice, mySeq);
       }
     } catch (err: any) {
       if (mySeq !== this.connectSeq) return;
       const msg =
         err?.name === 'NotAllowedError'
           ? 'Microphone permission was denied. Please allow microphone access to use voice commands.'
-          : formatGeminiBrowserError(err, 'tts').message || 'Could not start voice session.';
+          : err?.message || 'Could not start voice session.';
       this.setState('error', msg);
       this.disconnect(false);
     }
   }
 
+  private async connectDirectBrowserLive(
+    apiKey: string,
+    context: LiveContextPayload,
+    voice: string,
+    mySeq: number
+  ) {
+    const liveAi = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+    const systemInstruction = buildLiveVoiceSystemInstruction(context);
+    const modelsToTry = ['gemini-4-live', 'gemini-2.5-flash-native-audio-preview-09-2025'];
+
+    let lastErr: any = null;
+    for (const model of modelsToTry) {
+      if (mySeq !== this.connectSeq) return;
+      try {
+        const session = await liveAi.live.connect({
+          model,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: voice || 'Zephyr' },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            tools: [{ functionDeclarations: DIRECT_LIVE_BOOK_TOOLS }],
+            systemInstruction,
+          },
+          callbacks: {
+            onopen: () => {
+              if (mySeq !== this.connectSeq) return;
+              if (!this.isSessionReady) {
+                this.isSessionReady = true;
+                this.startMicStreaming();
+                this.setState('listening');
+              }
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (mySeq !== this.connectSeq) return;
+              const sc = message.serverContent;
+              if (sc?.inputTranscription?.text) {
+                this.onInputTranscript(sc.inputTranscription.text);
+              }
+              if (sc?.outputTranscription?.text) {
+                this.onOutputTranscript(sc.outputTranscription.text);
+              }
+              for (const part of sc?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  this.setState('speaking');
+                  this.enqueueOutputAudio(part.inlineData.data);
+                }
+              }
+              if (sc?.interrupted) {
+                this.flushOutputAudio();
+                this.setState('listening');
+              }
+              if (sc?.turnComplete && this.activeSources.size === 0) {
+                this.setState('listening');
+              }
+              if (message.toolCall?.functionCalls?.length) {
+                for (const call of message.toolCall.functionCalls) {
+                  if (!call.id || !call.name) continue;
+                  void this.handleIncomingToolCall({
+                    id: String(call.id),
+                    name: String(call.name),
+                    args: (call.args as Record<string, any>) || {},
+                  });
+                }
+              }
+            },
+            onerror: (err: any) => {
+              if (mySeq !== this.connectSeq) return;
+              this.setState('error', err?.message || 'Gemini Live connection error');
+              this.disconnect(false);
+            },
+            onclose: () => {
+              if (mySeq !== this.connectSeq) return;
+              this.isSessionReady = false;
+              this.directSession = null;
+              if (this.state !== 'error') {
+                this.setState('disconnected');
+              }
+              this.cleanupAudio();
+            },
+          },
+        });
+
+        if (mySeq !== this.connectSeq) {
+          try {
+            session.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        this.directSession = session;
+        if (!this.isSessionReady) {
+          this.isSessionReady = true;
+          this.startMicStreaming();
+          this.setState('listening');
+        }
+        return;
+      } catch (err: any) {
+        lastErr = err;
+        continue;
+      }
+    }
+
+    throw lastErr || new Error('Could not connect to Gemini Live voice session.');
+  }
+
+  private connectServerProxyLive(context: LiveContextPayload, voice: string, mySeq: number) {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/api/live`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (mySeq !== this.connectSeq) {
+        ws.close();
+        return;
+      }
+      ws.send(JSON.stringify({ type: 'init', context, voice }));
+    };
+
+    ws.onmessage = (event) => {
+      if (mySeq !== this.connectSeq) return;
+      let msg: any;
+      try {
+        msg = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'ready') {
+        if (!this.isSessionReady) {
+          this.isSessionReady = true;
+          this.startMicStreaming();
+          this.setState('listening');
+        }
+        return;
+      }
+
+      if (msg.type === 'inputTranscript' && typeof msg.text === 'string') {
+        this.onInputTranscript(msg.text);
+        return;
+      }
+
+      if (msg.type === 'outputTranscript' && typeof msg.text === 'string') {
+        this.onOutputTranscript(msg.text);
+        return;
+      }
+
+      if (msg.type === 'audio' && typeof msg.data === 'string') {
+        this.setState('speaking');
+        this.enqueueOutputAudio(msg.data);
+        return;
+      }
+
+      if (msg.type === 'interrupted') {
+        this.flushOutputAudio();
+        this.setState('listening');
+        return;
+      }
+
+      if (msg.type === 'turnComplete') {
+        if (this.activeSources.size === 0) {
+          this.setState('listening');
+        }
+        return;
+      }
+
+      if (msg.type === 'toolCall' && msg.id && msg.name) {
+        void this.handleIncomingToolCall({
+          id: String(msg.id),
+          name: String(msg.name),
+          args: (msg.args as Record<string, any>) || {},
+        });
+        return;
+      }
+
+      if (msg.type === 'error') {
+        this.setState('error', msg.message || 'Gemini Live connection error');
+        this.disconnect(false);
+      }
+    };
+
+    ws.onerror = () => {
+      if (mySeq !== this.connectSeq) return;
+      this.setState('error', 'Could not connect to the live voice server.');
+      this.disconnect(false);
+    };
+
+    ws.onclose = () => {
+      if (mySeq !== this.connectSeq) return;
+      this.isSessionReady = false;
+      this.ws = null;
+      if (this.state !== 'error') {
+        this.setState('disconnected');
+      }
+      this.cleanupAudio();
+    };
+  }
+
   private async handleIncomingToolCall(call: LiveToolCallEvent) {
+    const sendToolResult = (responsePayload: Record<string, any>) => {
+      if (!this.isSessionReady) return;
+      if (this.directSession) {
+        try {
+          this.directSession.sendToolResponse({
+            functionResponses: [
+              {
+                id: call.id,
+                name: call.name,
+                response: responsePayload,
+              },
+            ],
+          });
+        } catch {
+          // ignore send errors during teardown
+        }
+        return;
+      }
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(
+          JSON.stringify({
+            type: 'toolResponse',
+            id: call.id,
+            name: call.name,
+            response: responsePayload,
+          })
+        );
+      }
+    };
+
     try {
       const response = await this.onToolCall(call);
-      if (this.liveSession && this.isSessionOpen) {
-        this.liveSession.sendToolResponse({
-          functionResponses: [
-            {
-              id: call.id,
-              name: call.name,
-              response: response || { ok: true },
-            },
-          ],
-        });
-      }
+      sendToolResult(response || { ok: true });
     } catch (err: any) {
-      if (this.liveSession && this.isSessionOpen) {
-        this.liveSession.sendToolResponse({
-          functionResponses: [
-            {
-              id: call.id,
-              name: call.name,
-              response: { ok: false, error: err?.message || 'Tool execution failed' },
-            },
-          ],
-        });
-      }
+      sendToolResult({ ok: false, error: err?.message || 'Tool execution failed' });
     }
   }
 
@@ -309,7 +417,11 @@ CRITICAL RULES:
     this.processorNode = processor;
 
     processor.onaudioprocess = (e) => {
-      if (!this.liveSession || !this.isSessionOpen) return;
+      if (!this.isSessionReady) return;
+      const canSendDirect = Boolean(this.directSession);
+      const canSendWs = Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+      if (!canSendDirect && !canSendWs) return;
+
       const channelData = e.inputBuffer.getChannelData(0);
 
       let sum = 0;
@@ -322,12 +434,16 @@ CRITICAL RULES:
       const pcm16 = downsampleTo16k(channelData, this.inputCtx!.sampleRate);
       const base64 = int16ToBase64(pcm16);
       try {
-        this.liveSession.sendRealtimeInput({
-          audio: {
-            data: base64,
-            mimeType: 'audio/pcm;rate=16000',
-          },
-        });
+        if (canSendDirect) {
+          this.directSession.sendRealtimeInput({
+            audio: {
+              data: base64,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } else if (this.ws) {
+          this.ws.send(JSON.stringify({ type: 'audio', data: base64 }));
+        }
       } catch {
         // ignore send errors during teardown
       }
@@ -406,14 +522,22 @@ CRITICAL RULES:
 
   public disconnect(resetState = true) {
     this.connectSeq++;
-    this.isSessionOpen = false;
-    if (this.liveSession) {
+    this.isSessionReady = false;
+    if (this.directSession) {
       try {
-        this.liveSession.close();
+        this.directSession.close();
       } catch {
         // ignore
       }
-      this.liveSession = null;
+      this.directSession = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
     }
     this.cleanupAudio();
     if (resetState) {

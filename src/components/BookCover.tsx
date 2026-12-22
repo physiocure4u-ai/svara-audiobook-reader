@@ -17,7 +17,7 @@ export function BookCover({ coverDataUrl, title, author, size = 'md' }: BookCove
       : size === 'lg'
         ? 'w-28 h-40 sm:w-32 sm:h-44 rounded-xl'
         : size === 'xl'
-          ? 'w-44 h-60 sm:w-48 sm:h-64 rounded-2xl'
+          ? 'w-32 h-44 sm:w-44 sm:h-60 lg:w-48 lg:h-64 rounded-2xl'
           : size === 'shelf'
             ? 'w-full aspect-[3/4] rounded-xl'
             : 'w-20 h-28 rounded-xl';

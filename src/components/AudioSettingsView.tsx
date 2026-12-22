@@ -1,24 +1,40 @@
 import { useState } from 'react';
-import { Moon, Sun, Volume2, Loader2 } from 'lucide-react';
+import { Database, Loader2, Moon, Sun, Trash2, Volume2 } from 'lucide-react';
 import {
+  formatSpeedLabel,
   GEMINI_VOICES,
   NARRATION_STYLES,
+  PLAYBACK_SPEEDS,
   type LanguageCode,
   type NarrationStyleId,
   type ReaderSettings,
 } from '../types/audiobook';
 import { synthesizeSpeechBlob } from '../services/aiClient';
+import type { AudioCacheStats } from './SettingsView';
 
 interface AudioSettingsViewProps {
   settings: ReaderSettings;
+  audioCacheStats: AudioCacheStats;
   onChange: (next: ReaderSettings) => void;
+  onClearSavedAudio: () => Promise<void>;
 }
 
-const SPEED_OPTIONS = [0.75, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 MB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
-export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps) {
+export function AudioSettingsView({
+  settings,
+  audioCacheStats,
+  onChange,
+  onClearSavedAudio,
+}: AudioSettingsViewProps) {
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [confirmClearAudio, setConfirmClearAudio] = useState<boolean>(false);
+  const [clearingAudio, setClearingAudio] = useState<boolean>(false);
 
   const update = (patch: Partial<ReaderSettings>) => {
     onChange({ ...settings, ...patch });
@@ -61,10 +77,10 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
       <div className="flex items-center justify-between gap-4 border-b border-[#DFC7B2] dark:border-[#3B302B] pb-5">
         <div>
           <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
-            Voice & Audio Studio
+            Voice &amp; Audio Studio
           </h1>
-          <p className="text-sm text-[#66605C] dark:text-[#B8A89B] mt-0.5">
-            Choose narrator voice, storytelling delivery, playback speed, and theme.
+          <p className="text-sm text-[#4A433E] dark:text-[#D2C4B8] mt-0.5">
+            Choose narrator voice, storytelling delivery, playback speed, and saved audio.
           </p>
         </div>
         <button
@@ -92,7 +108,7 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
                 className={`min-h-[44px] rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                   settings.language === lang
                     ? 'bg-[#FFF7F0] dark:bg-[#1A1513] text-[#1A1817] dark:text-[#FFF1E5] shadow-xs'
-                    : 'text-[#66605C] dark:text-[#A59487] hover:text-[#1A1817] dark:hover:text-[#FFF1E5]'
+                    : 'text-[#4A433E] dark:text-[#D2C4B8] hover:text-[#1A1817] dark:hover:text-[#FFF1E5]'
                 }`}
               >
                 {lang === 'en' ? 'English' : 'हिन्दी (Hindi)'}
@@ -112,7 +128,7 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
               className={`min-h-[44px] rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                 settings.quality === 'fast'
                   ? 'bg-[#FFF7F0] dark:bg-[#1A1513] text-[#1A1817] dark:text-[#FFF1E5] shadow-xs'
-                  : 'text-[#66605C] dark:text-[#A59487] hover:text-[#1A1817] dark:hover:text-[#FFF1E5]'
+                  : 'text-[#4A433E] dark:text-[#D2C4B8] hover:text-[#1A1817] dark:hover:text-[#FFF1E5]'
               }`}
             >
               Flash Lite (Fast)
@@ -123,7 +139,7 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
               className={`min-h-[44px] rounded-lg text-sm font-medium transition-colors cursor-pointer ${
                 settings.quality === 'studio'
                   ? 'bg-[#FFF7F0] dark:bg-[#1A1513] text-[#1A1817] dark:text-[#FFF1E5] shadow-xs'
-                  : 'text-[#66605C] dark:text-[#A59487] hover:text-[#1A1817] dark:hover:text-[#FFF1E5]'
+                  : 'text-[#4A433E] dark:text-[#D2C4B8] hover:text-[#1A1817] dark:hover:text-[#FFF1E5]'
               }`}
             >
               Flash Studio
@@ -132,18 +148,18 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
         </div>
       </section>
 
-      {/* Playback Speed */}
+      {/* Playback Speed (0.5x to 3x) */}
       <section className="space-y-3">
         <div className="flex items-baseline justify-between">
-          <label className="text-sm font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+          <label htmlFor="audio-speed-select" className="text-sm font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
             Playback Speed
           </label>
           <span className="font-mono text-sm tabular-nums text-[#990F3D] dark:text-[#F07A9E] font-medium">
-            {settings.speed.toFixed(2).replace(/\.00$/, '.0')}x
+            {formatSpeedLabel(settings.speed)}
           </span>
         </div>
-        <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
-          {SPEED_OPTIONS.map((spd) => (
+        <div className="grid grid-cols-3 sm:grid-cols-9 gap-2">
+          {PLAYBACK_SPEEDS.map((spd) => (
             <button
               key={spd}
               type="button"
@@ -151,10 +167,10 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
               className={`min-h-[44px] rounded-xl text-xs font-mono tabular-nums font-medium border transition-colors cursor-pointer ${
                 Math.abs(settings.speed - spd) < 0.01
                   ? 'bg-[#990F3D] dark:bg-[#C42B5B] text-[#FFF7F0] border-transparent'
-                  : 'bg-[#FFF7F0] dark:bg-[#241D1A] text-[#33302E] dark:text-[#DECFC2] border-[#E3CCB8] dark:border-[#3B302B] hover:border-[#990F3D]/40 dark:hover:border-[#E05A80]/40'
+                  : 'bg-[#FFF7F0] dark:bg-[#241D1A] text-[#33302E] dark:text-[#DFD2C7] border-[#E3CCB8] dark:border-[#3B302B] hover:border-[#990F3D]/40 dark:hover:border-[#E05A80]/40'
               }`}
             >
-              {spd}x
+              {formatSpeedLabel(spd)}
             </button>
           ))}
         </div>
@@ -180,7 +196,7 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
                 }`}
               >
                 <p className="text-sm font-semibold text-[#1A1817] dark:text-[#FFF1E5]">{st.label}</p>
-                <p className="text-xs text-[#66605C] dark:text-[#B8A89B] mt-1 line-clamp-2">
+                <p className="text-xs text-[#4A433E] dark:text-[#D2C4B8] mt-1 line-clamp-2">
                   {st.prompt}
                 </p>
               </button>
@@ -195,20 +211,20 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
           <label className="text-sm font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
             Narrator Voice
           </label>
-          <span className="text-xs text-[#66605C] dark:text-[#B8A89B]">
+          <span className="text-xs text-[#4A433E] dark:text-[#D2C4B8]">
             Tap Test to preview
           </span>
         </div>
 
         {previewError && (
-          <p className="text-xs text-[#B91C1C] dark:text-red-400">{previewError}</p>
+          <p className="text-xs text-[#B91C1C] dark:text-red-300">{previewError}</p>
         )}
 
         {(['Female', 'Male'] as const).map((genderGroup) => {
           const groupVoices = GEMINI_VOICES.filter((v) => v.gender === genderGroup);
           return (
             <div key={genderGroup} className="space-y-2.5">
-              <h3 className="text-xs font-semibold tracking-wide text-[#66605C] dark:text-[#A59487]">
+              <h3 className="text-xs font-semibold tracking-wide text-[#4A433E] dark:text-[#D2C4B8]">
                 {genderGroup} Voices
               </h3>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -237,7 +253,7 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
                             {voice.gender}
                           </span>
                         </div>
-                        <p className="text-xs text-[#66605C] dark:text-[#B8A89B] truncate mt-0.5">
+                        <p className="text-xs text-[#4A433E] dark:text-[#D2C4B8] truncate mt-0.5">
                           {voice.tone}
                         </p>
                       </button>
@@ -263,6 +279,79 @@ export function AudioSettingsView({ settings, onChange }: AudioSettingsViewProps
           );
         })}
       </section>
+
+      {/* Saved Audio Storage */}
+      <section className="rounded-2xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#E3CCB8] dark:border-[#3B302B] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-xl bg-[#F2DFCE] dark:bg-[#312621] border border-[#DFC7B2] dark:border-[#4A3D36] flex items-center justify-center text-[#990F3D] dark:text-[#F07A9E] shrink-0">
+            <Database className="w-4 h-4" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+              Saved Audio ({audioCacheStats.count} {audioCacheStats.count === 1 ? 'clip' : 'clips'} ·{' '}
+              {formatBytes(audioCacheStats.totalBytes)})
+            </h2>
+            <p className="text-xs text-[#4A433E] dark:text-[#D2C4B8] mt-0.5">
+              Saved locally so replaying pages doesn&apos;t regenerate audio.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          disabled={audioCacheStats.count === 0 || clearingAudio}
+          onClick={() => setConfirmClearAudio(true)}
+          className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] hover:bg-[#FCE8E6] dark:hover:bg-red-950/40 text-[#8A1C1C] dark:text-red-300 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          Clear saved audio
+        </button>
+      </section>
+
+      {confirmClearAudio && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#1A1513]/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#FFF7F0] dark:bg-[#241D1A] border border-[#E3CCB8] dark:border-[#3B302B] p-6 space-y-4 shadow-2xl">
+            <h3 className="font-serif text-lg font-semibold text-[#1A1817] dark:text-[#FFF1E5]">
+              Clear saved audio?
+            </h3>
+            <p className="text-sm text-[#3A3430] dark:text-[#DFD2C7]">
+              This frees {formatBytes(audioCacheStats.totalBytes)} of cached narration clips. Your
+              books and bookmarks will not be deleted.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={clearingAudio}
+                onClick={() => setConfirmClearAudio(false)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-[#D4BCA7] dark:border-[#4A3D36] text-sm font-medium text-[#1A1817] dark:text-[#FFF1E5] hover:bg-[#F2DFCE] dark:hover:bg-[#312824] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingAudio}
+                onClick={async () => {
+                  setClearingAudio(true);
+                  try {
+                    await onClearSavedAudio();
+                  } finally {
+                    setClearingAudio(false);
+                    setConfirmClearAudio(false);
+                  }
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {clearingAudio && <Loader2 className="w-4 h-4 animate-spin" />}
+                Clear audio
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

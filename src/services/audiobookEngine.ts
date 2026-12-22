@@ -4,12 +4,13 @@ import type {
   NarrationSegment,
   ReaderSettings,
 } from '../types/audiobook';
-import { streamSpeechPcm, synthesizeSpeechBlob } from './aiClient';
+import { synthesizeSpeechBlob } from './aiClient';
 import {
   getCachedAudioBlob,
   makeAudioCacheKey,
   saveCachedAudioBlob,
 } from './libraryStore';
+import { splitParagraphIntoSentences } from '../utils/readAlong';
 
 export type PlaybackStatus = 'idle' | 'buffering' | 'playing' | 'paused' | 'error';
 
@@ -33,18 +34,11 @@ interface CachedAudioItem {
   durationSeconds: number;
 }
 
-/**
- * Estimates spoken duration (~14.5 chars/sec for English, ~13 chars/sec for Hindi)
- * when exact WAV duration isn't available yet.
- */
 function estimateDurationSeconds(text: string, language: LanguageCode): number {
   const charsPerSec = language === 'hi' ? 13 : 14.5;
   return Math.max(4, Math.round(text.length / charsPerSec));
 }
 
-/**
- * Parses exact audio duration from a standard PCM WAV Blob header (zero decoding overhead).
- */
 async function measureWavDurationSeconds(blob: Blob, fallbackSeconds: number): Promise<number> {
   try {
     if (blob.size < 44) return fallbackSeconds;
@@ -63,22 +57,16 @@ async function measureWavDurationSeconds(blob: Blob, fallbackSeconds: number): P
   }
 }
 
-/**
- * Splits a long paragraph cleanly at sentence boundaries.
- */
 function splitParagraphIntoChunks(text: string, maxChunkChars = 650): string[] {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (!cleaned) return [];
   if (cleaned.length <= maxChunkChars) return [cleaned];
 
-  const sentences = cleaned.match(/[^.!?।]+[.!?।]+["”’')]*|[^.!?।]+$/g) || [cleaned];
+  const sentences = splitParagraphIntoSentences(cleaned).map((s) => s.text.trim()).filter(Boolean);
   const chunks: string[] = [];
   let buffer = '';
 
-  for (const rawSentence of sentences) {
-    const sentence = rawSentence.trim();
-    if (!sentence) continue;
-
+  for (const sentence of sentences) {
     if ((buffer + ' ' + sentence).trim().length <= maxChunkChars) {
       buffer = buffer ? `${buffer} ${sentence}` : sentence;
     } else {
@@ -104,26 +92,88 @@ function splitParagraphIntoChunks(text: string, maxChunkChars = 650): string[] {
   return chunks;
 }
 
+function isUnreadablePlaceholderParagraph(text: string): boolean {
+  return /^\[Page \d+ (contains no selectable text|could not be extracted|could not be read).*\]$/.test(
+    text.trim()
+  );
+}
+
 /**
- * Builds continuous narration segments sized for ultra-fast streaming startup (~1-2s)
- * and 2-worker parallel background pre-buffering (~2x real-time throughput):
- * - Segment 0: ~500 chars (~32-38s) — streams progressively right away.
- * - Segments 1..N: ~650 chars (~38-45s) — each completes in a single fast turn so
- *   two parallel background workers consistently outpace playback and accumulate 10+
- *   minutes of uninterrupted audio ahead of the listener.
+ * Generates a fallback book-cover PNG data URL when a PDF has no rendered cover thumbnail
+ * so mobile lock-screen Media Session controls always show crisp cover art.
+ */
+function buildFallbackArtworkDataUrl(title: string, author: string): string | null {
+  try {
+    if (typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 512;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.fillStyle = '#FFF1E5';
+    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillStyle = '#990F3D';
+    ctx.fillRect(0, 0, 512, 18);
+    ctx.fillRect(0, 494, 512, 18);
+
+    ctx.fillStyle = '#1A1817';
+    ctx.font = '600 38px Georgia, serif';
+    const words = (title || 'Kahaanibaaz').split(/\s+/);
+    const lines: string[] = [];
+    let cur = '';
+    for (const w of words) {
+      const next = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(next).width > 420 && cur) {
+        lines.push(cur);
+        cur = w;
+      } else {
+        cur = next;
+      }
+      if (lines.length >= 4) break;
+    }
+    if (cur && lines.length < 5) lines.push(cur);
+
+    let y = 175;
+    for (const line of lines) {
+      ctx.fillText(line, 46, y);
+      y += 50;
+    }
+
+    ctx.fillStyle = '#4A433E';
+    ctx.font = '500 22px sans-serif';
+    ctx.fillText((author || 'Kahaanibaaz Audiobook').slice(0, 34), 46, 430);
+
+    return canvas.toDataURL('image/png');
+  } catch {
+    return null;
+  }
+}
+
+export interface BuildSegmentsOptions {
+  startParagraphIndex?: number;
+  startSentenceIndex?: number;
+  segmentIdOffset?: number;
+}
+
+/**
+ * Builds continuous narration segments sized for fast startup and seamless background pre-buffering.
+ * Supports starting cleanly from any specific paragraph and sentence index on `startPage`
+ * while keeping subsequent paragraphs intact so previously saved audio cache is reused.
  */
 export function buildNarrationSegments(
   book: BookRecord,
   startPage: number,
   endPage: number,
   language: LanguageCode,
-  translatedParagraphs?: Map<number, string[]>
+  translatedParagraphs?: Map<number, string[]>,
+  options?: BuildSegmentsOptions
 ): NarrationSegment[] {
   const s = Math.max(1, Math.min(book.totalPages, startPage));
   const e = Math.max(s, Math.min(book.totalPages, endPage));
   const segments: NarrationSegment[] = [];
 
-  const FAST_START_CHARS = 500;
+  const FAST_START_CHARS = 420;
   const STEADY_SEGMENT_CHARS = 650;
 
   let pendingSpoken = '';
@@ -133,7 +183,8 @@ export function buildNarrationSegments(
   let pendingChapterTitle = '';
   let pendingStartIdx = -1;
   let pendingEndIdx = -1;
-  let segCounter = 0;
+  let pendingStartSentenceIdx: number | undefined = undefined;
+  let segCounter = options?.segmentIdOffset ?? 0;
 
   const getCurrentLimit = () => (segments.length === 0 ? FAST_START_CHARS : STEADY_SEGMENT_CHARS);
 
@@ -146,6 +197,7 @@ export function buildNarrationSegments(
       chapterTitle: pendingChapterTitle,
       paragraphIndex: pendingStartIdx,
       endParagraphIndex: pendingEndIdx,
+      startSentenceIndex: pendingStartSentenceIdx,
       originalText: pendingOriginal.trim(),
       spokenText: pendingSpoken.trim(),
       language,
@@ -154,7 +206,11 @@ export function buildNarrationSegments(
     pendingOriginal = '';
     pendingStartIdx = -1;
     pendingEndIdx = -1;
+    pendingStartSentenceIdx = undefined;
   };
+
+  const customStartPara = Math.max(0, options?.startParagraphIndex ?? 0);
+  const customStartSent = Math.max(0, options?.startSentenceIndex ?? 0);
 
   for (let pageNum = s; pageNum <= e; pageNum++) {
     const page = book.pages[pageNum - 1];
@@ -163,30 +219,49 @@ export function buildNarrationSegments(
     const translatedParas = translatedParagraphs?.get(pageNum);
     const paraCount = Math.max(page.paragraphs.length, translatedParas?.length || 0);
 
-    // Flush across page boundaries once we already have a solid block (>= 65% full)
-    if (pendingSpoken && pendingSpoken.length >= getCurrentLimit() * 0.65) {
+    // Flush at page boundary so each page's saved audio stays cleanly cacheable per page
+    if (pendingSpoken) {
       flushPending();
     }
 
-    for (let pIdx = 0; pIdx < paraCount; pIdx++) {
-      const originalPara = (page.paragraphs[pIdx] || '').trim();
-      const spokenPara = (
+    const firstPara = pageNum === s ? Math.min(customStartPara, Math.max(0, paraCount - 1)) : 0;
+
+    for (let pIdx = firstPara; pIdx < paraCount; pIdx++) {
+      let originalPara = (page.paragraphs[pIdx] || '').trim();
+      let spokenPara = (
         translatedParas && translatedParas[pIdx] ? translatedParas[pIdx] : originalPara
       ).trim();
 
-      if (
-        !spokenPara ||
-        /^\[Page \d+ (contains no selectable text|could not be extracted)\.\]$/.test(spokenPara)
-      ) {
+      if (!spokenPara || isUnreadablePlaceholderParagraph(spokenPara)) {
         continue;
       }
 
+      // If starting mid-paragraph from a specific tapped sentence, slice cleanly at that sentence boundary
+      let sentenceOffsetForThisPara: number | undefined = undefined;
+      if (pageNum === s && pIdx === firstPara && customStartSent > 0) {
+        const sentences = splitParagraphIntoSentences(spokenPara);
+        if (customStartSent < sentences.length) {
+          const sliceFrom = sentences[customStartSent].startChar;
+          spokenPara = spokenPara.slice(sliceFrom).trim();
+          sentenceOffsetForThisPara = customStartSent;
+          const origSentences = splitParagraphIntoSentences(originalPara);
+          if (customStartSent < origSentences.length) {
+            originalPara = originalPara.slice(origSentences[customStartSent].startChar).trim();
+          }
+        }
+      }
+
+      if (!spokenPara) continue;
+
+      // Flush the custom mid-paragraph starter as its own segment so the NEXT paragraph
+      // starts fresh and hits previously saved IndexedDB audio!
+      const isCustomSentenceStart = sentenceOffsetForThisPara !== undefined && sentenceOffsetForThisPara > 0;
       const limit = getCurrentLimit();
 
-      if (spokenPara.length > limit) {
+      if (spokenPara.length > limit || isCustomSentenceStart) {
         flushPending();
-        const chunks = splitParagraphIntoChunks(spokenPara, getCurrentLimit());
-        chunks.forEach((chunk) => {
+        const chunks = splitParagraphIntoChunks(spokenPara, limit);
+        chunks.forEach((chunk, chunkIdx) => {
           segments.push({
             id: `${book.id}_p${pageNum}_g${segCounter++}_${language}`,
             pageNumber: pageNum,
@@ -194,6 +269,7 @@ export function buildNarrationSegments(
             chapterTitle: page.chapterTitle,
             paragraphIndex: pIdx,
             endParagraphIndex: pIdx,
+            startSentenceIndex: chunkIdx === 0 ? sentenceOffsetForThisPara : undefined,
             originalText: originalPara,
             spokenText: chunk,
             language,
@@ -212,6 +288,7 @@ export function buildNarrationSegments(
         pendingChapterTitle = page.chapterTitle;
         pendingStartIdx = pIdx;
         pendingEndIdx = pIdx;
+        pendingStartSentenceIdx = sentenceOffsetForThisPara;
       } else if (pageNum === pendingPageNum) {
         pendingEndIdx = pIdx;
       }
@@ -225,22 +302,27 @@ export function buildNarrationSegments(
   return segments;
 }
 
-// Target at least 10 full minutes (600 seconds) pre-buffered ahead in RAM + IndexedDB.
-// Two parallel background workers sustain ~1.8x-2.0x real-time synthesis so playback
-// never catches up to generation even on free-tier Gemini 4 Live audio.
+// Pre-buffer up to 10 minutes ahead using 2 parallel background workers so next parts
+// are already waiting in RAM as Blob URLs when the screen is locked!
 const TARGET_BUFFER_SECONDS = 600;
-const MAX_PREFETCH_SEGMENTS = 16;
+const MAX_PREFETCH_SEGMENTS = 18;
 const MAX_CONCURRENT_CONNECTIONS = 2;
-const WORKER_SPACING_MS = 350;
+const WORKER_SPACING_MS = 300;
+
+// Tiny 44-byte valid silent WAV used solely to unlock the persistent <audio> element on first tap
+const SILENT_UNLOCK_WAV =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 /**
- * Dual-channel continuous audiobook engine with:
- * - Instant Live-Streaming Startup (~1-2s time-to-first-voice via Web Audio PCM scheduler)
- * - 2-Worker Parallel Background Pre-Fetcher (outpaces playback at ~2x real-time to build
- *   a 10+ minute continuous buffer ahead in RAM + IndexedDB)
- * - Zero-Abort-Deadlock Handoff (background pre-fetches are NEVER aborted on sequential
- *   segment transitions, eliminating the infinite "Preparing voice..." stall)
- * - Separate Channel B (`assistantAudio`) for conversational summaries, explanations & Q&A.
+ * Lock-screen-safe, gapless audiobook playback engine built strictly on a single persistent
+ * HTMLAudioElement (`bookAudio`) + full Media Session API:
+ * - Plays every narration segment through a standard HTML5 <audio> element so iOS Safari and
+ *   Android Chrome keep playing with the screen locked or when switching apps.
+ * - Synchronous Blob URL handoff inside the `'ended'` event handler when the next segment is
+ *   already pre-buffered in RAM, so the next part starts automatically while locked.
+ * - Instant playback speed changes (0.5x to 3x) via `playbackRate` without regenerating audio.
+ * - Persistent IndexedDB audio caching so replaying any page reuses saved audio immediately.
+ * - Supports seamless `appendSegments()` for continuous book playback without gaps.
  */
 export class AudiobookPlaybackEngine {
   private bookAudio: HTMLAudioElement;
@@ -251,35 +333,20 @@ export class AudiobookPlaybackEngine {
   private errorMessage: string | null = null;
   private settings: ReaderSettings;
   private bookMeta: { title: string; author: string; coverDataUrl: string | null } | null = null;
+  private fallbackArtworkUrl: string | null = null;
 
   private runId = 0;
   private audioCache = new Map<string, CachedAudioItem>();
   private inFlightFetches = new Map<string, Promise<CachedAudioItem>>();
 
-  // Session-scoped abort controller: ONLY aborted on stop(), loadSegments(), voice change, or destroy().
-  // NEVER aborted during sequential segment playback transitions!
   private sessionAbort: AbortController = new AbortController();
-
-  // Foreground live-stream state (Web Audio PCM streaming for instant ~1-2s start)
-  private audioCtx: AudioContext | null = null;
-  private foregroundStreamAbort: AbortController | null = null;
-  private isForegroundStreaming = false;
-  private isWebAudioPlaying = false;
-  private activeWebAudioSources: AudioBufferSourceNode[] = [];
-  private webAudioStartTime = 0;
-  private webAudioTotalDuration = 0;
-  private webAudioTicker: ReturnType<typeof setInterval> | null = null;
   private htmlAudioTicker: ReturnType<typeof setInterval> | null = null;
-  private webAudioEndTimer: ReturnType<typeof setTimeout> | null = null;
-  private pausedResumeSegId: string | null = null;
-  private pausedResumeOffset = 0;
-
-  // Parallel background worker pool
-  private activeWorkerCount = 0;
-  private workersEnabled = false;
   private rateLimitTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Assistant speech channel (Channel B)
+  private activeWorkerCount = 0;
+  private workersEnabled = false;
+
+  // Channel B: Assistant replies (summaries, explanations, Q&A)
   private assistantSpeaking = false;
   private assistantRunId = 0;
   private assistantAbort: AbortController | null = null;
@@ -287,40 +354,73 @@ export class AudiobookPlaybackEngine {
   private onSnapshot: (snap: EngineSnapshot) => void;
   private onBookmarkAdvance: (seg: NarrationSegment, index: number) => void;
   private onRangeFinished: () => void;
+  private onNearEnd?: (remainingSegments: number, lastLoadedPage: number) => void;
 
   constructor(callbacks: {
     initialSettings: ReaderSettings;
     onSnapshot: (snap: EngineSnapshot) => void;
     onBookmarkAdvance: (seg: NarrationSegment, index: number) => void;
     onRangeFinished: () => void;
+    onNearEnd?: (remainingSegments: number, lastLoadedPage: number) => void;
   }) {
     this.settings = callbacks.initialSettings;
     this.onSnapshot = callbacks.onSnapshot;
     this.onBookmarkAdvance = callbacks.onBookmarkAdvance;
     this.onRangeFinished = callbacks.onRangeFinished;
+    this.onNearEnd = callbacks.onNearEnd;
 
-    this.bookAudio = new Audio();
+    this.bookAudio = document.createElement('audio');
     this.bookAudio.preload = 'auto';
+    this.bookAudio.setAttribute('playsinline', 'true');
     (this.bookAudio as any).preservesPitch = true;
+    (this.bookAudio as any).webkitPreservesPitch = true;
 
-    this.assistantAudio = new Audio();
+    this.assistantAudio = document.createElement('audio');
     this.assistantAudio.preload = 'auto';
+    this.assistantAudio.setAttribute('playsinline', 'true');
     (this.assistantAudio as any).preservesPitch = true;
 
     this.bookAudio.addEventListener('ended', () => {
-      if (this.status === 'playing' && !this.isWebAudioPlaying) {
-        void this.handleSegmentEnded();
+      if (this.status === 'playing') {
+        this.handleSegmentEndedSync();
       }
     });
 
     this.bookAudio.addEventListener('timeupdate', () => {
-      if (!this.isWebAudioPlaying) {
+      if (this.status === 'playing') {
+        this.updateMediaSessionPositionState();
+        this.emitSnapshot();
+      }
+    });
+
+    this.bookAudio.addEventListener('loadedmetadata', () => {
+      this.bookAudio.playbackRate = this.settings.speed;
+      this.updateMediaSessionPositionState();
+      this.emitSnapshot();
+    });
+
+    // Keep state synced if OS lock screen or Bluetooth headset pauses/resumes audio directly
+    this.bookAudio.addEventListener('pause', () => {
+      if (this.status === 'playing' && !this.bookAudio.ended) {
+        this.status = 'paused';
+        this.clearTimers();
+        this.updateMediaSessionMetadata();
+        this.emitSnapshot();
+      }
+    });
+
+    this.bookAudio.addEventListener('play', () => {
+      if (this.status === 'paused' && this.segments.length > 0 && !this.isSilentUnlockSrc()) {
+        this.status = 'playing';
+        this.bookAudio.playbackRate = this.settings.speed;
+        this.startHtmlAudioTicker(this.runId);
+        this.updateMediaSessionMetadata();
         this.emitSnapshot();
       }
     });
 
     this.bookAudio.addEventListener('error', () => {
-      if ((this.status === 'playing' || this.status === 'buffering') && !this.isWebAudioPlaying) {
+      if ((this.status === 'playing' || this.status === 'buffering') && !this.isSilentUnlockSrc()) {
         this.status = 'error';
         this.errorMessage = 'Audio playback encountered an interruption. Tap Retry to continue.';
         this.emitSnapshot();
@@ -330,69 +430,115 @@ export class AudiobookPlaybackEngine {
     this.registerMediaSessionHandlers();
   }
 
-  private ensureAudioContext(): AudioContext | null {
-    if (typeof window === 'undefined') return null;
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioCtx) return null;
-    if (!this.audioCtx || this.audioCtx.state === 'closed') {
-      try {
-        this.audioCtx = new AudioCtx({ sampleRate: 24000 });
-      } catch {
-        this.audioCtx = new AudioCtx();
-      }
-    }
-    if (this.audioCtx.state === 'suspended') {
-      this.audioCtx.resume().catch(() => {});
-    }
-    return this.audioCtx;
+  private isSilentUnlockSrc(): boolean {
+    return this.bookAudio.src.startsWith('data:audio/wav;base64,UklGRig');
   }
 
   private registerMediaSessionHandlers() {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
-    try {
-      navigator.mediaSession.setActionHandler('play', () => {
-        void this.resume();
-      });
-      navigator.mediaSession.setActionHandler('pause', () => {
-        this.pause();
-      });
-      navigator.mediaSession.setActionHandler('previoustrack', () => {
+    const ms = navigator.mediaSession;
+    const trySet = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Browser does not support this specific action
+      }
+    };
+
+    trySet('play', () => {
+      void this.resume();
+    });
+    trySet('pause', () => {
+      this.pause();
+    });
+    trySet('previoustrack', () => {
+      void this.skipPrevious();
+    });
+    trySet('nexttrack', () => {
+      void this.skipNext();
+    });
+    trySet('seekbackward', (details) => {
+      const offset = details?.seekOffset || 15;
+      if (this.bookAudio.currentTime > offset) {
+        this.bookAudio.currentTime = Math.max(0, this.bookAudio.currentTime - offset);
+        this.updateMediaSessionPositionState();
+        this.emitSnapshot();
+      } else {
         void this.skipPrevious();
-      });
-      navigator.mediaSession.setActionHandler('nexttrack', () => {
+      }
+    });
+    trySet('seekforward', (details) => {
+      const offset = details?.seekOffset || 15;
+      const dur = this.getPlaybackDuration();
+      if (dur > 0 && this.bookAudio.currentTime + offset < dur - 1) {
+        this.bookAudio.currentTime = this.bookAudio.currentTime + offset;
+        this.updateMediaSessionPositionState();
+        this.emitSnapshot();
+      } else {
         void this.skipNext();
-      });
-      navigator.mediaSession.setActionHandler('seekbackward', () => {
-        void this.skipPrevious();
-      });
-      navigator.mediaSession.setActionHandler('seekforward', () => {
-        void this.skipNext();
-      });
-      navigator.mediaSession.setActionHandler('stop', () => {
-        this.stop();
-      });
-    } catch {
-      // Some browsers omit specific MediaSession handlers
-    }
+      }
+    });
+    trySet('seekto', (details) => {
+      if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+        const dur = this.getPlaybackDuration();
+        this.bookAudio.currentTime = Math.max(0, Math.min(dur || details.seekTime, details.seekTime));
+        this.updateMediaSessionPositionState();
+        this.emitSnapshot();
+      }
+    });
+    trySet('stop', () => {
+      this.stop();
+    });
   }
 
   private updateMediaSessionMetadata() {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const seg = this.segments[this.currentIndex];
     if (!seg || !this.bookMeta) return;
+
+    const artworkSrc = this.bookMeta.coverDataUrl || this.fallbackArtworkUrl;
+    const artworkType = artworkSrc?.startsWith('data:image/png') ? 'image/png' : 'image/jpeg';
+
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: `${this.bookMeta.title}`,
-        artist: `Page ${seg.pageNumber} · ${seg.chapterTitle}`,
-        album: seg.language === 'hi' ? 'Kahaanibaaz (Hindi Narration)' : 'Kahaanibaaz Audiobook',
-        artwork: this.bookMeta.coverDataUrl
-          ? [{ src: this.bookMeta.coverDataUrl, sizes: '340x440', type: 'image/jpeg' }]
+        title: this.bookMeta.title,
+        artist: `Page ${seg.pageNumber} · ${seg.chapterTitle || this.bookMeta.author}`,
+        album: seg.language === 'hi' ? 'Kahaanibaaz (Hindi)' : 'Kahaanibaaz Audiobook',
+        artwork: artworkSrc
+          ? [
+              { src: artworkSrc, sizes: '340x440', type: artworkType },
+              { src: artworkSrc, sizes: '512x512', type: artworkType },
+            ]
           : [],
       });
       navigator.mediaSession.playbackState =
         this.status === 'playing' ? 'playing' : this.status === 'paused' ? 'paused' : 'none';
+      this.updateMediaSessionPositionState();
     } catch {
       // ignore unsupported MediaMetadata errors
+    }
+  }
+
+  private updateMediaSessionPositionState() {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      typeof navigator.mediaSession.setPositionState !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const duration = this.getPlaybackDuration();
+      const position = this.getPlaybackCurrentTime();
+      if (Number.isFinite(duration) && duration > 0) {
+        navigator.mediaSession.setPositionState({
+          duration,
+          playbackRate: Math.max(0.5, Math.min(3, this.settings.speed || 1)),
+          position: Math.max(0, Math.min(duration, position)),
+        });
+      }
+    } catch {
+      // ignore invalid position state errors during src transitions
     }
   }
 
@@ -402,15 +548,22 @@ export class AudiobookPlaybackEngine {
       next.style !== this.settings.style ||
       next.quality !== this.settings.quality;
 
+    const speedChanged = Math.abs(next.speed - this.settings.speed) > 0.001;
     this.settings = next;
+
+    // Apply speed immediately on the active <audio> element without regenerating audio!
     this.bookAudio.playbackRate = next.speed;
-    this.assistantAudio.playbackRate = Math.min(1.5, Math.max(0.85, next.speed));
+    (this.bookAudio as any).preservesPitch = true;
+    this.assistantAudio.playbackRate = Math.min(2.0, Math.max(0.75, next.speed));
+
+    if (speedChanged) {
+      this.updateMediaSessionPositionState();
+      this.emitSnapshot();
+    }
 
     if (voiceOrQualityChanged) {
-      this.pausedResumeSegId = null;
-      this.pausedResumeOffset = 0;
       this.resetSessionAbort();
-      this.clearAudioCache();
+      this.clearMemoryCache();
       if (this.status === 'playing' || (this.status === 'paused' && this.workersEnabled)) {
         this.workersEnabled = true;
         this.ensureParallelBufferWorkers();
@@ -420,27 +573,44 @@ export class AudiobookPlaybackEngine {
 
   public setBookMeta(meta: { title: string; author: string; coverDataUrl: string | null }) {
     this.bookMeta = meta;
+    this.fallbackArtworkUrl = meta.coverDataUrl
+      ? null
+      : buildFallbackArtworkDataUrl(meta.title, meta.author);
     this.updateMediaSessionMetadata();
   }
 
   public loadSegments(segments: NarrationSegment[], startIndex = 0, autoPlay = false) {
     this.runId++;
     this.workersEnabled = false;
-    this.pausedResumeSegId = null;
-    this.pausedResumeOffset = 0;
-    this.stopWebAudioPlayback();
     this.resetSessionAbort();
-    this.clearAudioCache();
+    this.clearMemoryCache();
     this.clearTimers();
     this.bookAudio.pause();
     this.segments = segments;
     this.currentIndex = Math.max(0, Math.min(segments.length - 1, startIndex));
     this.errorMessage = null;
     this.status = segments.length > 0 ? 'paused' : 'idle';
+    this.updateMediaSessionMetadata();
     this.emitSnapshot();
 
     if (autoPlay && segments.length > 0) {
       void this.playIndex(this.currentIndex);
+    }
+  }
+
+  /**
+   * Appends upcoming narration segments seamlessly to the active continuous queue
+   * without interrupting current playback or discarding buffered audio.
+   */
+  public appendSegments(newSegments: NarrationSegment[]) {
+    if (newSegments.length === 0) return;
+    const existingIds = new Set(this.segments.map((s) => s.id));
+    const unique = newSegments.filter((s) => !existingIds.has(s.id));
+    if (unique.length === 0) return;
+    this.segments = [...this.segments, ...unique];
+    this.emitSnapshot();
+    if (this.workersEnabled) {
+      this.ensureParallelBufferWorkers();
     }
   }
 
@@ -461,22 +631,17 @@ export class AudiobookPlaybackEngine {
   }
 
   /**
-   * Unlocks BOTH HTML5 <audio> and Web AudioContext synchronously inside a user tap
-   * so instant live streaming AND gapless HTML5 segment transitions work on iOS Safari.
+   * Unlocks the persistent HTMLAudioElement synchronously inside a user tap
+   * so background & lock-screen playback and automatic next-part handoffs work on mobile Safari/Chrome.
    */
   public unlockAudioForMobile() {
     try {
-      const ctx = this.ensureAudioContext();
-      if (ctx && ctx.state === 'suspended') {
-        void ctx.resume();
-      }
       if (!this.bookAudio.src) {
-        this.bookAudio.src =
-          'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+        this.bookAudio.src = SILENT_UNLOCK_WAV;
         const p = this.bookAudio.play();
         if (p) {
           p.then(() => {
-            if (this.status !== 'playing' || this.isWebAudioPlaying) {
+            if (this.status !== 'playing' && this.isSilentUnlockSrc()) {
               this.bookAudio.pause();
             }
           }).catch(() => {});
@@ -491,8 +656,6 @@ export class AudiobookPlaybackEngine {
     if (this.segments.length === 0) return;
     this.stopAssistantSpeech();
     this.clearTimers();
-    this.stopWebAudioPlayback();
-    this.bookAudio.pause();
 
     const clamped = Math.max(0, Math.min(this.segments.length - 1, index));
     const seg = this.segments[clamped];
@@ -502,15 +665,16 @@ export class AudiobookPlaybackEngine {
     this.errorMessage = null;
     this.workersEnabled = true;
     this.onBookmarkAdvance(seg, clamped);
+    this.notifyNearEndIfNeeded();
 
-    // 1. FAST PATH: Segment is ALREADY pre-buffered in RAM -> swap & play instantaneously (<20ms)!
+    // 1. RAM FAST PATH: Already pre-buffered in RAM -> swap src & play synchronously!
     const readyCached = this.audioCache.get(seg.id);
     if (readyCached) {
       await this.playCachedItem(readyCached, clamped, myRunId);
       return;
     }
 
-    // 2. INDEXEDDB CACHE PATH: Check persistent offline cache before hitting the network!
+    // 2. INDEXEDDB SAVED AUDIO PATH: Reuse stored audio without regenerating!
     const cacheKey = this.makeCacheKey(seg);
     const persistedBlob = await getCachedAudioBlob(cacheKey);
     if (myRunId !== this.runId) return;
@@ -530,47 +694,31 @@ export class AudiobookPlaybackEngine {
       return;
     }
 
-    // 3. IN-FLIGHT PREFETCH PATH: A background worker is ALREADY synthesizing this exact segment!
-    // CRITICAL: NEVER abort it — just await it smoothly so we don't throw away 25s of progress!
-    const inflight = this.inFlightFetches.get(seg.id);
-    if (inflight) {
-      this.status = 'buffering';
-      this.updateMediaSessionMetadata();
-      this.emitSnapshot();
-      try {
-        const item = await inflight;
-        if (myRunId !== this.runId) return;
-        await this.playCachedItem(item, clamped, myRunId);
-        return;
-      } catch (err: any) {
-        if (myRunId !== this.runId) return;
-        // If the background prefetch failed (e.g. transient error), fall through cleanly to live streaming
-        console.warn('[In-Flight Prefetch Fallback]', err?.message || err);
-      }
-    }
-
-    // 4. LIVE-STREAMING PATH: Start speaking in ~1-2 seconds via /api/tts/stream + Web Audio PCM!
-    // Simultaneously spin up background pre-fetching for upcoming segments so Segment 1+ is ready!
+    // 3. GENERATE OR AWAIT IN-FLIGHT PREFETCH -> Play via standard HTMLAudioElement!
     this.status = 'buffering';
+    this.bookAudio.pause();
     this.updateMediaSessionMetadata();
     this.emitSnapshot();
 
+    // Kick off background worker for upcoming segments right away while this one generates!
+    this.ensureParallelBufferWorkers();
+
     try {
-      await this.playViaLiveStream(seg, clamped, myRunId);
+      const item = await this.getOrFetchAudio(seg);
+      if (myRunId !== this.runId) return;
+      await this.playCachedItem(item, clamped, myRunId);
     } catch (err: any) {
       if (myRunId !== this.runId) return;
-      // Never leave status stuck in 'buffering' even on unexpected AbortError!
       console.error('[Playback Error]', err);
       const isDailyQuota = Boolean(err?.isDailyQuota);
       const isRateLimit =
         !isDailyQuota &&
-        (err?.status === 429 ||
-          String(err?.message || '').toLowerCase().includes('rate limit'));
+        (err?.status === 429 || String(err?.message || '').toLowerCase().includes('rate limit'));
 
       if (isRateLimit && rateLimitRetryCount < 1) {
         this.status = 'buffering';
         this.errorMessage =
-          'Gemini rate limit reached — pausing briefly and retrying automatically in 8 seconds...';
+          'Voice rate limit reached — pausing briefly and retrying automatically in 8 seconds...';
         this.emitSnapshot();
         this.rateLimitTimer = setTimeout(() => {
           if (myRunId === this.runId) {
@@ -583,27 +731,70 @@ export class AudiobookPlaybackEngine {
       this.status = 'error';
       this.errorMessage =
         err?.name === 'AbortError'
-          ? 'Audio stream was interrupted. Tap Play to continue.'
-          : err?.message || 'Could not generate Gemini audio for this passage.';
+          ? 'Audio generation was interrupted. Tap Play to continue.'
+          : err?.message || 'Could not generate voice audio for this passage.';
       this.emitSnapshot();
     }
   }
 
   /**
-   * Plays an already-cached WAV item cleanly on HTML5 <audio> (preserving iOS lock-screen controls),
-   * with an automatic Web Audio fallback if browser autoplay policy blocks <audio> after a streamed segment.
+   * Synchronous zero-await track handoff on `'ended'` whenever the next segment is already in RAM.
+   * Keeping src assignment + play() synchronous inside the 'ended' event keeps iOS/Android
+   * lock-screen and background playback alive seamlessly across parts!
    */
-  private async playCachedItem(item: CachedAudioItem, segIdx: number, myRunId: number) {
-    const seg = this.segments[segIdx];
-    const resumeOffset =
-      seg && this.pausedResumeSegId === seg.id && this.pausedResumeOffset > 0.4
-        ? Math.min(this.pausedResumeOffset, Math.max(0, item.durationSeconds - 1))
-        : 0;
-    this.pausedResumeSegId = null;
-    this.pausedResumeOffset = 0;
+  private handleSegmentEndedSync() {
+    if (this.currentIndex < this.segments.length - 1) {
+      const nextIdx = this.currentIndex + 1;
+      const nextSeg = this.segments[nextIdx];
+      const nextReady = this.audioCache.get(nextSeg.id);
 
+      if (nextReady) {
+        const myRunId = ++this.runId;
+        this.currentIndex = nextIdx;
+        this.errorMessage = null;
+        this.workersEnabled = true;
+        this.onBookmarkAdvance(nextSeg, nextIdx);
+        this.notifyNearEndIfNeeded();
+
+        this.bookAudio.src = nextReady.url;
+        this.bookAudio.playbackRate = this.settings.speed;
+        (this.bookAudio as any).preservesPitch = true;
+
+        const playPromise = this.bookAudio.play();
+        this.status = 'playing';
+        this.startHtmlAudioTicker(myRunId);
+        this.evictOldCacheEntries(nextIdx);
+        this.updateMediaSessionMetadata();
+        this.emitSnapshot();
+        this.ensureParallelBufferWorkers();
+
+        if (playPromise) {
+          playPromise.catch((err) => {
+            if (myRunId !== this.runId) return;
+            console.error('[Lock-screen Next Track Play Error]', err);
+            this.status = 'paused';
+            this.errorMessage = 'Tap Play to continue reading.';
+            this.updateMediaSessionMetadata();
+            this.emitSnapshot();
+          });
+        }
+        return;
+      }
+
+      // Not yet in RAM (checking IndexedDB or awaiting in-flight prefetch)
+      void this.playIndex(nextIdx);
+    } else {
+      this.workersEnabled = false;
+      this.status = 'paused';
+      this.clearTimers();
+      this.updateMediaSessionMetadata();
+      this.emitSnapshot();
+      this.onRangeFinished();
+    }
+  }
+
+  private async playCachedItem(item: CachedAudioItem, segIdx: number, myRunId: number) {
     try {
-      this.isWebAudioPlaying = false;
       this.bookAudio.src = item.url;
       this.bookAudio.playbackRate = this.settings.speed;
       (this.bookAudio as any).preservesPitch = true;
@@ -612,14 +803,6 @@ export class AudiobookPlaybackEngine {
       if (myRunId !== this.runId) {
         this.bookAudio.pause();
         return;
-      }
-
-      if (resumeOffset > 0) {
-        try {
-          this.bookAudio.currentTime = resumeOffset;
-        } catch {
-          // ignore if metadata seek not ready yet
-        }
       }
 
       this.status = 'playing';
@@ -631,224 +814,16 @@ export class AudiobookPlaybackEngine {
       this.ensureParallelBufferWorkers();
     } catch (err: any) {
       if (myRunId !== this.runId) return;
-      // If HTMLAudioElement was blocked by mobile autoplay policy after Web Audio segment,
-      // seamlessly decode & play the WAV blob on our already-unlocked AudioContext!
-      const ctx = this.ensureAudioContext();
-      if (ctx) {
-        try {
-          await this.playBlobViaWebAudio(item.blob, segIdx, myRunId);
-          return;
-        } catch (waErr) {
-          console.error('[WebAudio Fallback Playback Error]', waErr);
-        }
-      }
       this.status = 'error';
       this.errorMessage = err?.message || 'Could not start audio playback. Tap Play to continue.';
       this.emitSnapshot();
     }
   }
 
-  /**
-   * Decodes and plays a cached WAV blob on Web AudioContext (fallback when HTML5 <audio> play is blocked).
-   */
-  private async playBlobViaWebAudio(blob: Blob, segIdx: number, myRunId: number) {
-    const ctx = this.ensureAudioContext();
-    if (!ctx) throw new Error('AudioContext unavailable');
-    if (ctx.state === 'suspended') await ctx.resume();
-
-    const arrBuf = await blob.arrayBuffer();
-    if (myRunId !== this.runId) return;
-    const audioBuf = await ctx.decodeAudioData(arrBuf.slice(0));
-    if (myRunId !== this.runId) return;
-
-    const source = ctx.createBufferSource();
-    source.buffer = audioBuf;
-    source.playbackRate.value = this.settings.speed;
-    source.connect(ctx.destination);
-
-    this.isWebAudioPlaying = true;
-    this.activeWebAudioSources = [source];
-    this.webAudioStartTime = ctx.currentTime;
-    this.webAudioTotalDuration = audioBuf.duration;
-
-    source.onended = () => {
-      if (myRunId === this.runId && this.status === 'playing' && this.isWebAudioPlaying) {
-        this.stopWebAudioPlayback();
-        void this.handleSegmentEnded();
-      }
-    };
-
-    source.start(0);
-    this.status = 'playing';
-    this.errorMessage = null;
-    this.startWebAudioTicker(myRunId);
-    this.evictOldCacheEntries(segIdx);
-    this.updateMediaSessionMetadata();
-    this.emitSnapshot();
-    this.ensureParallelBufferWorkers();
-  }
-
-  /**
-   * Streams raw 24kHz PCM progressively from /api/tts/stream into a gapless Web Audio scheduler.
-   * Starts speaking in ~1-2 seconds while simultaneously saving the WAV to RAM + IndexedDB
-   * and running background workers for upcoming segments!
-   */
-  private async playViaLiveStream(seg: NarrationSegment, segIdx: number, myRunId: number) {
-    const ctx = this.ensureAudioContext();
-    if (!ctx) {
-      // Browser lacks Web Audio API — fall back to unary WAV synthesis
-      const item = await this.getOrFetchAudio(seg);
-      if (myRunId !== this.runId) return;
-      await this.playCachedItem(item, segIdx, myRunId);
-      return;
-    }
-
-    if (ctx.state === 'suspended') {
-      try {
-        await ctx.resume();
-      } catch {
-        // continue
-      }
-    }
-
-    const streamAbort = new AbortController();
-    this.foregroundStreamAbort = streamAbort;
-    this.isForegroundStreaming = true;
-    this.isWebAudioPlaying = true;
-    this.activeWebAudioSources = [];
-    this.webAudioTotalDuration = 0;
-
-    let started = false;
-    let nextStartTime = 0;
-    let lastSource: AudioBufferSourceNode | null = null;
-    const speed = this.settings.speed;
-
-    try {
-      const { wavBlob, durationSeconds } = await streamSpeechPcm(
-        seg.spokenText,
-        {
-          voice: this.settings.voice,
-          style: this.settings.style,
-          quality: this.settings.quality,
-        },
-        seg.language,
-        (pcmBytes, sampleRate) => {
-          if (myRunId !== this.runId || streamAbort.signal.aborted) return;
-
-          const sampleCount = Math.floor(pcmBytes.byteLength / 2);
-          if (sampleCount <= 0) return;
-
-          // Convert 16-bit LE signed PCM -> Float32Array
-          const float32 = new Float32Array(sampleCount);
-          const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
-          for (let i = 0; i < sampleCount; i++) {
-            float32[i] = view.getInt16(i * 2, true) / 32768;
-          }
-
-          const audioBuffer = ctx.createBuffer(1, sampleCount, sampleRate);
-          audioBuffer.copyToChannel(float32, 0);
-
-          const source = ctx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.playbackRate.value = speed;
-          source.connect(ctx.destination);
-
-          const now = ctx.currentTime;
-          if (!started) {
-            started = true;
-            // Small 240ms cushion prevents micro-underruns while starting in <1.5s
-            nextStartTime = now + 0.24;
-            this.webAudioStartTime = nextStartTime;
-            this.status = 'playing';
-            this.errorMessage = null;
-            this.evictOldCacheEntries(segIdx);
-            this.updateMediaSessionMetadata();
-            this.startWebAudioTicker(myRunId);
-            this.emitSnapshot();
-            // Immediately launch Worker 1 for Segment idx + 1 right as voice starts!
-            this.ensureParallelBufferWorkers();
-          } else if (nextStartTime < now + 0.04) {
-            nextStartTime = now + 0.04;
-          }
-
-          source.start(nextStartTime);
-          nextStartTime += audioBuffer.duration / speed;
-          this.webAudioTotalDuration += audioBuffer.duration;
-          this.activeWebAudioSources.push(source);
-          lastSource = source;
-        },
-        streamAbort.signal
-      );
-
-      // Stream download finished! Free up the live slot immediately so Worker 2 starts!
-      this.isForegroundStreaming = false;
-      this.foregroundStreamAbort = null;
-
-      if (myRunId !== this.runId) return;
-
-      // Persist the assembled WAV blob to RAM + IndexedDB so replays & pauses are instant!
-      const cacheKey = this.makeCacheKey(seg);
-      void saveCachedAudioBlob(cacheKey, wavBlob);
-      if (!this.audioCache.has(seg.id)) {
-        this.audioCache.set(seg.id, {
-          url: URL.createObjectURL(wavBlob),
-          blob: wavBlob,
-          durationSeconds,
-        });
-      }
-
-      // Now that foreground stream freed its connection slot, launch Worker 2 immediately!
-      this.ensureParallelBufferWorkers();
-
-      // Wait for the remaining scheduled Web Audio tail to finish cleanly, then advance!
-      const remainingMs = Math.max(0, (nextStartTime - ctx.currentTime) * 1000);
-      let advanced = false;
-      const triggerAdvance = () => {
-        if (advanced) return;
-        advanced = true;
-        if (this.webAudioEndTimer) {
-          clearTimeout(this.webAudioEndTimer);
-          this.webAudioEndTimer = null;
-        }
-        if (myRunId === this.runId && this.status === 'playing' && this.isWebAudioPlaying) {
-          this.stopWebAudioPlayback();
-          void this.handleSegmentEnded();
-        }
-      };
-
-      if (lastSource && remainingMs > 40) {
-        (lastSource as AudioBufferSourceNode).onended = triggerAdvance;
-        // Safety guard in case onended is delayed on backgrounded tab
-        this.webAudioEndTimer = setTimeout(triggerAdvance, remainingMs + 450);
-      } else {
-        triggerAdvance();
-      }
-    } catch (err) {
-      this.isForegroundStreaming = false;
-      this.foregroundStreamAbort = null;
-      this.stopWebAudioPlayback();
-      throw err;
-    }
-  }
-
-  private startWebAudioTicker(expectedRunId: number) {
-    if (this.webAudioTicker) clearInterval(this.webAudioTicker);
-    this.webAudioTicker = setInterval(() => {
-      if (expectedRunId !== this.runId || !this.isWebAudioPlaying) {
-        if (this.webAudioTicker) {
-          clearInterval(this.webAudioTicker);
-          this.webAudioTicker = null;
-        }
-        return;
-      }
-      this.emitSnapshot();
-    }, 150);
-  }
-
   private startHtmlAudioTicker(expectedRunId: number) {
     if (this.htmlAudioTicker) clearInterval(this.htmlAudioTicker);
     this.htmlAudioTicker = setInterval(() => {
-      if (expectedRunId !== this.runId || this.status !== 'playing' || this.isWebAudioPlaying) {
+      if (expectedRunId !== this.runId || this.status !== 'playing') {
         if (this.htmlAudioTicker) {
           clearInterval(this.htmlAudioTicker);
           this.htmlAudioTicker = null;
@@ -859,49 +834,20 @@ export class AudiobookPlaybackEngine {
     }, 150);
   }
 
-  private stopWebAudioPlayback() {
-    this.foregroundStreamAbort?.abort();
-    this.foregroundStreamAbort = null;
-    this.isForegroundStreaming = false;
-    this.isWebAudioPlaying = false;
-
-    if (this.webAudioTicker) {
-      clearInterval(this.webAudioTicker);
-      this.webAudioTicker = null;
-    }
-    if (this.webAudioEndTimer) {
-      clearTimeout(this.webAudioEndTimer);
-      this.webAudioEndTimer = null;
-    }
-
-    for (const src of this.activeWebAudioSources) {
-      try {
-        src.onended = null;
-        src.stop();
-        src.disconnect();
-      } catch {
-        // ignore already-stopped sources
-      }
-    }
-    this.activeWebAudioSources = [];
-    this.webAudioStartTime = 0;
-    this.webAudioTotalDuration = 0;
-  }
-
   public async resume() {
     if (this.segments.length === 0) return;
     this.stopAssistantSpeech();
 
     if (
       this.status === 'paused' &&
-      !this.isWebAudioPlaying &&
       this.bookAudio.src &&
-      !this.bookAudio.src.startsWith('data:audio/wav;base64,UklGRig') &&
+      !this.isSilentUnlockSrc() &&
       !this.bookAudio.ended &&
       this.bookAudio.readyState >= 2
     ) {
       try {
         this.bookAudio.playbackRate = this.settings.speed;
+        (this.bookAudio as any).preservesPitch = true;
         await this.bookAudio.play();
         this.status = 'playing';
         this.workersEnabled = true;
@@ -919,17 +865,10 @@ export class AudiobookPlaybackEngine {
   }
 
   public pause() {
-    const seg = this.segments[this.currentIndex];
-    if (this.isWebAudioPlaying && seg) {
-      this.pausedResumeSegId = seg.id;
-      this.pausedResumeOffset = this.getPlaybackCurrentTime();
-    }
     this.runId++;
     this.clearTimers();
-    this.stopWebAudioPlayback();
     this.bookAudio.pause();
     this.status = this.segments.length > 0 ? 'paused' : 'idle';
-    // Keep background pre-buffering running while paused so playback resumes smoothly without interruption
     if (this.segments.length > 0) {
       this.workersEnabled = true;
     }
@@ -943,14 +882,15 @@ export class AudiobookPlaybackEngine {
   public stop() {
     this.runId++;
     this.workersEnabled = false;
-    this.pausedResumeSegId = null;
-    this.pausedResumeOffset = 0;
     this.clearTimers();
-    this.stopWebAudioPlayback();
     this.resetSessionAbort();
     this.stopAssistantSpeech();
     this.bookAudio.pause();
-    this.bookAudio.currentTime = 0;
+    try {
+      this.bookAudio.currentTime = 0;
+    } catch {
+      // ignore if not seekable
+    }
     this.status = this.segments.length > 0 ? 'paused' : 'idle';
     this.updateMediaSessionMetadata();
     this.emitSnapshot();
@@ -958,24 +898,23 @@ export class AudiobookPlaybackEngine {
 
   public async skipNext() {
     if (this.currentIndex < this.segments.length - 1) {
-      this.pausedResumeSegId = null;
-      this.pausedResumeOffset = 0;
       await this.playIndex(this.currentIndex + 1);
     }
   }
 
   public async skipPrevious() {
     const curTime = this.getPlaybackCurrentTime();
-    if (!this.isWebAudioPlaying && curTime > 4) {
-      this.bookAudio.currentTime = 0;
-      this.pausedResumeSegId = null;
-      this.pausedResumeOffset = 0;
+    if (curTime > 4) {
+      try {
+        this.bookAudio.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      this.updateMediaSessionPositionState();
       this.emitSnapshot();
       return;
     }
     if (this.currentIndex > 0) {
-      this.pausedResumeSegId = null;
-      this.pausedResumeOffset = 0;
       await this.playIndex(this.currentIndex - 1);
     }
   }
@@ -983,28 +922,24 @@ export class AudiobookPlaybackEngine {
   public async jumpToPage(pageNumber: number, autoPlay = true) {
     const idx = this.segments.findIndex((s) => s.pageNumber >= pageNumber);
     if (idx === -1) return false;
-    this.pausedResumeSegId = null;
-    this.pausedResumeOffset = 0;
     if (autoPlay) {
       await this.playIndex(idx);
     } else {
       this.currentIndex = idx;
       this.status = 'paused';
       this.onBookmarkAdvance(this.segments[idx], idx);
+      this.updateMediaSessionMetadata();
       this.emitSnapshot();
     }
     return true;
   }
 
-  private async handleSegmentEnded() {
-    if (this.currentIndex < this.segments.length - 1) {
-      await this.playIndex(this.currentIndex + 1);
-    } else {
-      this.workersEnabled = false;
-      this.status = 'paused';
-      this.updateMediaSessionMetadata();
-      this.emitSnapshot();
-      this.onRangeFinished();
+  private notifyNearEndIfNeeded() {
+    if (!this.onNearEnd || this.segments.length === 0) return;
+    const remaining = this.segments.length - 1 - this.currentIndex;
+    if (remaining <= 6) {
+      const lastSeg = this.segments[this.segments.length - 1];
+      this.onNearEnd(remaining, lastSeg.pageNumber);
     }
   }
 
@@ -1025,21 +960,12 @@ export class AudiobookPlaybackEngine {
     this.inFlightFetches.clear();
   }
 
-  /**
-   * 2-worker parallel background pre-fetcher.
-   * Respects MAX_CONCURRENT_CONNECTIONS = 2 (counting any active foreground live stream as 1 slot):
-   * - While Segment 0 is live-streaming: 1 background worker pre-synthesizes Segment 1.
-   * - Once Segment 0 finishes downloading: 2 background workers pre-synthesize Segments 2, 3, 4...
-   *   in parallel (~1.8x-2.0x real-time!), steadily building a 10+ minute continuous buffer ahead!
-   */
   private ensureParallelBufferWorkers() {
-    if (!this.workersEnabled || (this.status !== 'playing' && this.status !== 'paused')) return;
+    if (!this.workersEnabled || (this.status !== 'playing' && this.status !== 'paused' && this.status !== 'buffering')) {
+      return;
+    }
 
-    const maxWorkers = this.isForegroundStreaming
-      ? Math.max(1, MAX_CONCURRENT_CONNECTIONS - 1)
-      : MAX_CONCURRENT_CONNECTIONS;
-
-    while (this.activeWorkerCount < maxWorkers) {
+    while (this.activeWorkerCount < MAX_CONCURRENT_CONNECTIONS) {
       const nextIdx = this.findNextUnfetchedSegmentIndex();
       if (nextIdx === -1) break;
       this.spawnBufferWorker();
@@ -1054,7 +980,7 @@ export class AudiobookPlaybackEngine {
       try {
         while (
           this.workersEnabled &&
-          (this.status === 'playing' || this.status === 'paused') &&
+          (this.status === 'playing' || this.status === 'paused' || this.status === 'buffering') &&
           !sessionSignal.aborted
         ) {
           const { bufferedSeconds } = this.inspectBufferAhead();
@@ -1076,7 +1002,6 @@ export class AudiobookPlaybackEngine {
             if (sessionSignal.aborted || err?.name === 'AbortError' || err?.isDailyQuota) {
               break;
             }
-            // Brief backoff on transient error, then allow retry once before exiting worker
             await new Promise((r) => setTimeout(r, 2500));
             if (sessionSignal.aborted || !this.workersEnabled) break;
             break;
@@ -1093,11 +1018,6 @@ export class AudiobookPlaybackEngine {
     void runWorker();
   }
 
-  /**
-   * Finds the earliest upcoming segment within the prefetch window that is neither
-   * already cached in RAM nor currently being synthesized by another worker.
-   * When paused, also checks currentIndex first so resuming plays instantaneously!
-   */
   private findNextUnfetchedSegmentIndex(): number {
     const { bufferedSeconds } = this.inspectBufferAhead();
     if (bufferedSeconds >= TARGET_BUFFER_SECONDS) return -1;
@@ -1120,7 +1040,6 @@ export class AudiobookPlaybackEngine {
     let bufferedCount = 0;
     let bufferedSeconds = 0;
 
-    // Include remaining time on the currently playing or paused cached segment
     if (this.status === 'playing') {
       const curDur = this.getPlaybackDuration();
       const curTime = this.getPlaybackCurrentTime();
@@ -1172,7 +1091,6 @@ export class AudiobookPlaybackEngine {
 
     const fetchPromise = (async () => {
       try {
-        // 1. Check persistent IndexedDB cache first (instant replay, zero API quota cost)
         const cachedBlob = await getCachedAudioBlob(cacheKey);
         if (cachedBlob) {
           const durationSeconds = await measureWavDurationSeconds(cachedBlob, estSeconds);
@@ -1185,7 +1103,6 @@ export class AudiobookPlaybackEngine {
           return item;
         }
 
-        // 2. Synthesize via Gemini TTS / Live audio cascade and persist WAV blob
         const blob = await synthesizeSpeechBlob(
           seg.spokenText,
           {
@@ -1229,44 +1146,33 @@ export class AudiobookPlaybackEngine {
     }
   }
 
-  private clearAudioCache() {
-    for (const item of this.audioCache.values()) {
-      URL.revokeObjectURL(item.url);
+  public clearMemoryCache() {
+    const activeSegId = this.status === 'playing' ? this.segments[this.currentIndex]?.id : null;
+    for (const [id, item] of this.audioCache.entries()) {
+      if (id !== activeSegId) {
+        URL.revokeObjectURL(item.url);
+        this.audioCache.delete(id);
+      }
     }
-    this.audioCache.clear();
     this.inFlightFetches.clear();
   }
 
   private getPlaybackCurrentTime(): number {
-    if (this.isWebAudioPlaying && this.audioCtx && this.webAudioStartTime > 0) {
-      const elapsed = Math.max(0, (this.audioCtx.currentTime - this.webAudioStartTime) * this.settings.speed);
-      return this.webAudioTotalDuration > 0 ? Math.min(elapsed, this.webAudioTotalDuration) : elapsed;
-    }
-    const curSeg = this.segments[this.currentIndex];
-    if (this.status === 'paused' && curSeg && this.pausedResumeSegId === curSeg.id) {
-      return this.pausedResumeOffset;
-    }
     return Number.isFinite(this.bookAudio.currentTime) ? this.bookAudio.currentTime : 0;
   }
 
   private getPlaybackDuration(): number {
-    if (this.isWebAudioPlaying) {
-      const seg = this.segments[this.currentIndex];
-      const est = seg ? estimateDurationSeconds(seg.spokenText, seg.language) : 0;
-      return Math.max(this.webAudioTotalDuration, this.isForegroundStreaming ? est : this.webAudioTotalDuration);
+    if (Number.isFinite(this.bookAudio.duration) && this.bookAudio.duration > 0) {
+      return this.bookAudio.duration;
     }
     const curSeg = this.segments[this.currentIndex];
     const cachedCur = curSeg ? this.audioCache.get(curSeg.id) : undefined;
-    if (cachedCur && (!Number.isFinite(this.bookAudio.duration) || this.bookAudio.duration <= 0)) {
+    if (cachedCur) {
       return cachedCur.durationSeconds;
     }
-    return Number.isFinite(this.bookAudio.duration) ? this.bookAudio.duration : 0;
+    return 0;
   }
 
-  /**
-   * Channel B: Speaks a summary, explanation, or Q&A answer using Gemini expressive TTS
-   * completely separately from book narration (never moves or overwrites the book bookmark).
-   */
   public async speakAssistantText(
     text: string,
     language: LanguageCode,
@@ -1315,7 +1221,7 @@ export class AudiobookPlaybackEngine {
             this.assistantAudio.addEventListener('ended', onEnd);
             this.assistantAudio.addEventListener('error', onErr);
             this.assistantAudio.src = url;
-            this.assistantAudio.playbackRate = Math.min(1.35, Math.max(0.9, this.settings.speed));
+            this.assistantAudio.playbackRate = Math.min(2.0, Math.max(0.85, this.settings.speed));
             this.assistantAudio.play().catch((e) => {
               cleanup();
               reject(e);
@@ -1345,7 +1251,11 @@ export class AudiobookPlaybackEngine {
     this.assistantAbort?.abort();
     this.assistantAbort = null;
     this.assistantAudio.pause();
-    this.assistantAudio.currentTime = 0;
+    try {
+      this.assistantAudio.currentTime = 0;
+    } catch {
+      // ignore
+    }
     if (this.assistantSpeaking) {
       this.assistantSpeaking = false;
       this.emitSnapshot();
@@ -1354,13 +1264,9 @@ export class AudiobookPlaybackEngine {
 
   public destroy() {
     this.stop();
-    this.clearAudioCache();
-    try {
-      void this.audioCtx?.close();
-    } catch {
-      // ignore
-    }
-    this.audioCtx = null;
+    this.clearMemoryCache();
+    this.bookAudio.removeAttribute('src');
+    this.assistantAudio.removeAttribute('src');
   }
 
   private emitSnapshot() {
@@ -1372,7 +1278,7 @@ export class AudiobookPlaybackEngine {
       currentSegment: this.segments[this.currentIndex] ?? null,
       bufferedAhead: bufferedCount,
       bufferedSecondsAhead: Math.round(bufferedSeconds),
-      isBufferingAhead: this.activeWorkerCount > 0,
+      isBufferingAhead: this.activeWorkerCount > 0 || this.inFlightFetches.size > 0,
       currentTime: this.getPlaybackCurrentTime(),
       duration: this.getPlaybackDuration(),
       errorMessage: this.errorMessage,

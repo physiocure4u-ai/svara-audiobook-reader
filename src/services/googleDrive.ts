@@ -10,9 +10,13 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import { getGoogleClientId } from './apiKeyStore';
 
-export const SCOPES = ['https://www.googleapis.com/auth/drive.readonly'];
+export const SCOPES = [
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.appdata',
+];
 const GIS_SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.appdata',
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
 ];
@@ -244,7 +248,7 @@ async function signInViaGis(
       callback: (resp: GisTokenResponse) => {
         if (resp?.error) {
           if (resp.error === 'access_denied') {
-            finish(new Error('Google Drive permission was denied. Please allow read-only Drive access to browse your PDFs.'));
+            finish(new Error('Google Drive permission was denied. Please allow Drive access to browse PDFs and sync your reading progress.'));
           } else {
             finish(new Error(resp.error_description || `Google Sign-In error: ${resp.error}`));
           }
@@ -578,3 +582,234 @@ export async function downloadDrivePdfFile(
   const fileName = file.name.toLowerCase().endsWith('.pdf') ? file.name : `${file.name}.pdf`;
   return new File([blob], fileName, { type: 'application/pdf' });
 }
+
+export async function downloadDrivePdfById(
+  accessToken: string,
+  driveFileId: string,
+  fileName: string,
+  onProgress?: (percent: number) => void
+): Promise<File> {
+  return downloadDrivePdfFile(
+    accessToken,
+    {
+      id: driveFileId,
+      name: fileName,
+      mimeType: 'application/pdf',
+      isFolder: false,
+      sizeBytes: 0,
+      modifiedTime: '',
+      ownerName: '',
+    },
+    onProgress
+  );
+}
+
+// ============================================================================
+// Cross-Device Reading Sync (Google Drive hidden appDataFolder)
+// ============================================================================
+
+const SYNC_FILE_NAME = 'kahaanibaaz-reading-sync-v1.json';
+
+export interface SyncedBookProgress {
+  bookKey: string;
+  title: string;
+  fileName: string;
+  fileSize: number;
+  driveFileId?: string;
+  pageNumber: number;
+  paragraphIndex: number;
+  sentenceIndex?: number;
+  language: 'en' | 'hi';
+  voice: string;
+  speed: number;
+  updatedAt: number;
+}
+
+export interface DriveSyncState {
+  version: 1;
+  updatedAt: number;
+  settings: {
+    language: 'en' | 'hi';
+    voice: string;
+    speed: number;
+    updatedAt: number;
+  };
+  lastBookKey?: string;
+  books: Record<string, SyncedBookProgress>;
+}
+
+export function buildBookSyncKey(
+  fileName: string,
+  fileSize?: number,
+  driveFileId?: string
+): string {
+  if (driveFileId) {
+    return `drive:${driveFileId}`;
+  }
+  const normalizedName = fileName.trim().toLowerCase();
+  const safeSize = Number.isFinite(fileSize) && (fileSize || 0) > 0 ? Math.floor(fileSize!) : 0;
+  return `file:${normalizedName}:${safeSize}`;
+}
+
+export async function loadDriveSyncState(accessToken: string): Promise<{
+  fileId: string | null;
+  state: DriveSyncState | null;
+}> {
+  const params = new URLSearchParams({
+    spaces: 'appDataFolder',
+    q: `name = '${SYNC_FILE_NAME}' and trashed = false`,
+    fields: 'files(id,modifiedTime)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '1',
+  });
+
+  const listRes = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+
+  if (listRes.status === 401 || listRes.status === 403) {
+    const check = await isAuthOrScopeFailure(listRes);
+    if (check.expired) {
+      cachedAccessToken = null;
+      throw new DriveAuthExpiredError(
+        'Please sign in to Google Drive again to enable reading progress sync.'
+      );
+    }
+    throw new Error(check.message || `Could not access Drive sync data (${listRes.status}).`);
+  }
+
+  if (!listRes.ok) {
+    throw new Error(`Could not check Google Drive sync data (${listRes.status}).`);
+  }
+
+  const listData = await listRes.json();
+  const fileId: string | null = listData?.files?.[0]?.id ? String(listData.files[0].id) : null;
+  if (!fileId) {
+    return { fileId: null, state: null };
+  }
+
+  const contentRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+
+  if (contentRes.status === 401 || contentRes.status === 403) {
+    const check = await isAuthOrScopeFailure(contentRes);
+    if (check.expired) {
+      cachedAccessToken = null;
+      throw new DriveAuthExpiredError();
+    }
+    throw new Error(check.message || `Could not read Drive sync file (${contentRes.status}).`);
+  }
+
+  if (!contentRes.ok) {
+    return { fileId, state: null };
+  }
+
+  try {
+    const parsed = (await contentRes.json()) as DriveSyncState;
+    if (parsed && typeof parsed === 'object' && parsed.version === 1 && parsed.books) {
+      return { fileId, state: parsed };
+    }
+    return { fileId, state: null };
+  } catch {
+    return { fileId, state: null };
+  }
+}
+
+export async function saveDriveSyncState(
+  accessToken: string,
+  state: DriveSyncState,
+  existingFileId?: string | null
+): Promise<string> {
+  const payload = JSON.stringify(state);
+
+  if (existingFileId) {
+    const patchRes = await fetch(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+        existingFileId
+      )}?uploadType=media&fields=id`,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        body: payload,
+      }
+    );
+
+    if (patchRes.ok) {
+      const data = await patchRes.json().catch(() => ({}));
+      return String(data?.id || existingFileId);
+    }
+
+    if (patchRes.status === 401 || patchRes.status === 403) {
+      const check = await isAuthOrScopeFailure(patchRes);
+      if (check.expired) {
+        cachedAccessToken = null;
+        throw new DriveAuthExpiredError(
+          'Please sign in to Google Drive again to save your reading progress.'
+        );
+      }
+      throw new Error(check.message || `Could not update Drive sync data (${patchRes.status}).`);
+    }
+
+    // If 404 (file removed externally), fall through to creating a fresh sync file
+    if (patchRes.status !== 404) {
+      throw new Error(`Could not update Google Drive sync data (${patchRes.status}).`);
+    }
+  }
+
+  const boundary = `kahaanibaaz_sync_${Date.now()}`;
+  const metadata = JSON.stringify({
+    name: SYNC_FILE_NAME,
+    parents: ['appDataFolder'],
+    mimeType: 'application/json',
+  });
+  const multipartBody = [
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    metadata,
+    `--${boundary}`,
+    'Content-Type: application/json; charset=UTF-8',
+    '',
+    payload,
+    `--${boundary}--`,
+  ].join('\r\n');
+
+  const createRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: multipartBody,
+    }
+  );
+
+  if (createRes.status === 401 || createRes.status === 403) {
+    const check = await isAuthOrScopeFailure(createRes);
+    if (check.expired) {
+      cachedAccessToken = null;
+      throw new DriveAuthExpiredError(
+        'Please sign in to Google Drive again to save your reading progress.'
+      );
+    }
+    throw new Error(check.message || `Could not create Drive sync file (${createRes.status}).`);
+  }
+
+  if (!createRes.ok) {
+    const errText = await createRes.text().catch(() => '');
+    throw new Error(`Could not save reading sync to Google Drive (${createRes.status}): ${errText.slice(0, 120)}`);
+  }
+
+  const created = await createRes.json();
+  return String(created?.id || '');
+}
+

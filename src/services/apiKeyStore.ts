@@ -1,25 +1,10 @@
+// Browser-only storage for user-supplied keys (saved strictly in localStorage, never in code/repo)
 const GEMINI_API_KEY_STORAGE_KEY = 'svara_gemini_api_key_v1';
+const GOOGLE_CLIENT_ID_STORAGE_KEY = 'svara_google_oauth_client_id_v1';
 
-type ApiKeyListener = () => void;
-const listeners = new Set<ApiKeyListener>();
-
-export class MissingApiKeyError extends Error {
-  public readonly isMissingApiKey = true;
-
-  constructor(
-    message = 'No Gemini API key saved in this browser. Open Settings to paste your Gemini API key.'
-  ) {
-    super(message);
-    this.name = 'MissingApiKeyError';
-  }
-}
-
-export function isMissingApiKeyError(err: unknown): boolean {
-  return (
-    err instanceof MissingApiKeyError ||
-    Boolean((err as { isMissingApiKey?: boolean } | null)?.isMissingApiKey)
-  );
-}
+type StorageListener = () => void;
+const geminiKeyListeners = new Set<StorageListener>();
+const googleClientIdListeners = new Set<StorageListener>();
 
 export function getGeminiApiKey(): string {
   try {
@@ -44,31 +29,19 @@ export function setGeminiApiKey(rawKey: string): void {
   } catch {
     // ignore storage errors
   }
-  listeners.forEach((fn) => fn());
+  geminiKeyListeners.forEach((fn) => fn());
 }
 
 export function clearGeminiApiKey(): void {
   setGeminiApiKey('');
 }
 
-export function requireGeminiApiKey(): string {
-  const key = getGeminiApiKey();
-  if (!key) {
-    throw new MissingApiKeyError();
-  }
-  return key;
-}
-
-export function subscribeApiKeyChange(listener: ApiKeyListener): () => void {
-  listeners.add(listener);
+export function subscribeGeminiApiKeyChange(listener: StorageListener): () => void {
+  geminiKeyListeners.add(listener);
   return () => {
-    listeners.delete(listener);
+    geminiKeyListeners.delete(listener);
   };
 }
-
-// Browser-only storage for Google Drive OAuth Client ID (used on GitHub Pages / static hosts)
-const GOOGLE_CLIENT_ID_STORAGE_KEY = 'svara_google_oauth_client_id_v1';
-const googleClientIdListeners = new Set<ApiKeyListener>();
 
 export function getGoogleClientId(): string {
   try {
@@ -100,7 +73,7 @@ export function clearGoogleClientId(): void {
   setGoogleClientId('');
 }
 
-export function subscribeGoogleClientIdChange(listener: ApiKeyListener): () => void {
+export function subscribeGoogleClientIdChange(listener: StorageListener): () => void {
   googleClientIdListeners.add(listener);
   return () => {
     googleClientIdListeners.delete(listener);

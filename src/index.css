@@ -11,11 +11,21 @@
   html {
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
+    overflow-x: hidden;
+  }
+
+  body {
+    overflow-x: hidden;
+    overscroll-behavior-y: none;
   }
 
   h1, h2, .font-display {
     font-family: var(--font-serif);
     text-wrap: balance;
+  }
+
+  button, a, input, select {
+    touch-action: manipulation;
   }
 }
 
@@ -25,6 +35,20 @@
 
 .pb-safe {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+/* Larger thumb-friendly audio scrubber on touch screens */
+input[type="range"] {
+  min-height: 28px;
+}
+
+/* Hide horizontal scrollbar on touch prompt rows while preserving scroll */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

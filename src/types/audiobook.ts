@@ -60,6 +60,12 @@ export const NARRATION_STYLES: { id: NarrationStyleId; label: string; prompt: st
   },
 ];
 
+export const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
+
+export function formatSpeedLabel(speed: number): string {
+  return `${Number(speed.toFixed(2))}x`;
+}
+
 export interface BookChapter {
   index: number;
   title: string;
@@ -73,6 +79,9 @@ export interface BookPage {
   paragraphs: string[];
   chapterIndex: number;
   chapterTitle: string;
+  needsOcr?: boolean;
+  ocrRecognized?: boolean;
+  ocrFailed?: boolean;
 }
 
 export interface ReadingRange {
@@ -85,10 +94,17 @@ export interface ReadingRange {
 export interface BookBookmark {
   pageNumber: number;
   paragraphIndex: number;
+  sentenceIndex?: number;
   segmentIndex: number;
   language: LanguageCode;
   updatedAt: number;
   range?: ReadingRange | null;
+}
+
+export interface BookOcrSummary {
+  scannedPages: number;
+  recognizedPages: number;
+  unreadablePages: number;
 }
 
 export interface BookRecord {
@@ -105,6 +121,9 @@ export interface BookRecord {
   bookmark: BookBookmark;
   addedAt: number;
   lastOpenedAt: number;
+  driveFileId?: string | null;
+  isScannedPdf?: boolean;
+  ocrSummary?: BookOcrSummary;
 }
 
 export interface BookSummaryItem {
@@ -112,11 +131,13 @@ export interface BookSummaryItem {
   title: string;
   author: string;
   fileName: string;
+  fileSize?: number;
   totalPages: number;
   sourceLanguage: LanguageCode;
   coverDataUrl: string | null;
   bookmark: BookBookmark;
   lastOpenedAt: number;
+  driveFileId?: string | null;
 }
 
 export interface NarrationSegment {
@@ -126,6 +147,7 @@ export interface NarrationSegment {
   chapterTitle: string;
   paragraphIndex: number;
   endParagraphIndex?: number;
+  startSentenceIndex?: number;
   originalText: string;
   spokenText: string;
   language: LanguageCode;
